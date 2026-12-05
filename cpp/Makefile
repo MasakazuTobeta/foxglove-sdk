@@ -13,6 +13,7 @@ endif
 
 CMAKE_BUILD_TYPE?=RelWithDebInfo
 FOXGLOVE_REMOTE_ACCESS?=ON
+FOXGLOVE_WEBTRANSPORT?=OFF
 # Sanitizer builds need a nightly Rust toolchain (-Zbuild-std). Corrosion resolves this
 # name against the installed rustup toolchains, so CI can override it with a pinned
 # nightly (e.g. nightly-2026-07-22) when the floating nightly is broken.
@@ -47,6 +48,7 @@ build:
 		$(if $(FOXGLOVE_BUILD_EXAMPLES),-DFOXGLOVE_BUILD_EXAMPLES=$(FOXGLOVE_BUILD_EXAMPLES)) \
 		$(if $(FOXGLOVE_PREBUILT_LIB_DIR),-DFOXGLOVE_PREBUILT_LIB_DIR=$(FOXGLOVE_PREBUILT_LIB_DIR)) \
 		-DFOXGLOVE_REMOTE_ACCESS=$(FOXGLOVE_REMOTE_ACCESS) \
+		-DFOXGLOVE_WEBTRANSPORT=$(FOXGLOVE_WEBTRANSPORT) \
 		$(CMAKE_ARGS) \
 		-B $(BUILD_DIR)
 	cmake --build $(BUILD_DIR) -j $(or $(PARALLEL_JOBS),8) --config $(CMAKE_BUILD_TYPE)
@@ -100,10 +102,12 @@ CARGO_LIB_DIR = ../target/$(if $(CARGO_BUILD_TARGET),$(CARGO_BUILD_TARGET)/)rele
 .PHONY: build-dist
 build-dist:
 	cd ../c && FOXGLOVE_SDK_LANGUAGE=c cargo rustc --release --lib --crate-type staticlib \
-		--no-default-features --features $(FOXGLOVE_CRYPTO_PROVIDER)
+		--no-default-features --features $(FOXGLOVE_CRYPTO_PROVIDER) \
+		$(if $(filter ON,$(FOXGLOVE_WEBTRANSPORT)),--features webtransport)
 	cd ../c && FOXGLOVE_SDK_LANGUAGE=c cargo rustc --release --lib --crate-type cdylib \
 		--no-default-features --features $(FOXGLOVE_CRYPTO_PROVIDER) \
 		$(if $(filter ON,$(FOXGLOVE_REMOTE_ACCESS)),--features remote-access) \
+		$(if $(filter ON,$(FOXGLOVE_WEBTRANSPORT)),--features webtransport) \
 		$(if $(filter ON,$(FOXGLOVE_REQUIRE_CUDA)),--features require-cuda)
 	mkdir -p $(CPP_SDK_DIR)/lib $(CPP_SDK_DIR)/include $(CPP_SDK_DIR)/src $(CPP_SDK_DIR)/lib/cmake/foxglove-sdk
 	cp $(CARGO_LIB_DIR)/$(STATICLIB_NAME) $(CPP_SDK_DIR)/lib/

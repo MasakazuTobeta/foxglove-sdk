@@ -367,6 +367,95 @@ FoxgloveError WebSocketServer::stop() {
   return FoxgloveError(error);
 }
 
+FoxgloveResult<uint16_t> WebSocketServer::startWebTransport(const WebTransportServerOptions& options
+) const {
+  uint16_t port = 0;
+  const auto& tls = options.tls_identity;
+  const foxglove_error error = foxglove_server_start_webtransport(
+    impl_.get(),
+    {options.host.data(), options.host.size()},
+    options.port,
+    reinterpret_cast<const uint8_t*>(tls.cert.data()),
+    tls.cert.size(),
+    reinterpret_cast<const uint8_t*>(tls.key.data()),
+    tls.key.size(),
+    {options.origin.data(), options.origin.size()},
+    {options.token.data(), options.token.size()},
+    &port
+  );
+  if (error != foxglove_error::FOXGLOVE_ERROR_OK) {
+    return tl::unexpected(static_cast<FoxgloveError>(error));
+  }
+  return port;
+}
+
+bool WebTransportDeadline::isFresh() const {
+  return foxglove_webtransport_deadline_is_fresh(deadline_);
+}
+
+FoxgloveResult<uint16_t> WebSocketServer::startWebTransportWithCommands(
+  const WebTransportServerOptions& options, const std::vector<std::string>& topics,
+  WebTransportCommandHandler handler, WebTransportRegistrationCheck isRegistered
+) const {
+  if (!handler) {
+    return tl::unexpected(FoxgloveError::ValueError);
+  }
+  std::vector<foxglove_string> topicViews;
+  topicViews.reserve(topics.size());
+  for (const auto& topic : topics) {
+    topicViews.push_back({topic.data(), topic.size()});
+  }
+  struct CommandCallbacks {
+    WebTransportCommandHandler handler;
+    WebTransportRegistrationCheck isRegistered;
+  };
+  const bool checkRegistration = static_cast<bool>(isRegistered);
+  const foxglove_webtransport_command_callbacks callbacks{
+    new CommandCallbacks{std::move(handler), std::move(isRegistered)},
+    [](const void* context, uint32_t clientId, uint32_t channelId, const uint8_t* data, size_t size,
+       const foxglove_webtransport_deadline* deadline) {
+      internal::callbackGuard("onWebTransportCommand", [&] {
+        const WebTransportDeadline view(deadline);
+        static_cast<const CommandCallbacks*>(context)->handler(
+          clientId, channelId, reinterpret_cast<const std::byte*>(data), size, view
+        );
+      });
+    },
+    [](const void* context) { delete static_cast<const CommandCallbacks*>(context); },
+    checkRegistration
+      ? +[](const void* context, uint32_t clientId, uint32_t channelId) {
+          bool registered = false;
+          internal::callbackGuard("isWebTransportCommandRegistered", [&] {
+            registered = static_cast<const CommandCallbacks*>(context)->isRegistered(clientId,
+                                                                                      channelId);
+          });
+          return registered;
+        }
+      : nullptr,
+  };
+  uint16_t port = 0;
+  const auto& tls = options.tls_identity;
+  const foxglove_error error = foxglove_server_start_webtransport_with_commands(
+    impl_.get(),
+    {options.host.data(), options.host.size()},
+    options.port,
+    reinterpret_cast<const uint8_t*>(tls.cert.data()),
+    tls.cert.size(),
+    reinterpret_cast<const uint8_t*>(tls.key.data()),
+    tls.key.size(),
+    {options.origin.data(), options.origin.size()},
+    {options.token.data(), options.token.size()},
+    topicViews.data(),
+    topicViews.size(),
+    callbacks,
+    &port
+  );
+  if (error != foxglove_error::FOXGLOVE_ERROR_OK) {
+    return tl::unexpected(static_cast<FoxgloveError>(error));
+  }
+  return port;
+}
+
 uint16_t WebSocketServer::port() const {
   return foxglove_server_get_port(impl_.get());
 }

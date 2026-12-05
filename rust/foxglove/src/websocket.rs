@@ -17,6 +17,12 @@ mod streams;
 mod subscription;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "webtransport")]
+mod webtransport;
+#[cfg(feature = "webtransport")]
+mod webtransport_commands;
+#[cfg(feature = "webtransport")]
+pub use webtransport_commands::{WebTransportCommands, WebTransportDeadline};
 #[doc(hidden)]
 pub mod ws_protocol;
 

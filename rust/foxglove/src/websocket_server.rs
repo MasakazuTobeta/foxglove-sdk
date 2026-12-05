@@ -304,6 +304,36 @@ impl Debug for WebSocketServerHandle {
 }
 
 impl WebSocketServerHandle {
+    /// Starts a TLS WebTransport listener with its own UDP address.
+    ///
+    /// The listener uses the same channels and lifetime as this server. The origin
+    /// must be an exact HTTPS origin and the token must be a 32-byte hex secret.
+    #[cfg(feature = "webtransport")]
+    pub fn start_webtransport(
+        &self,
+        addr: SocketAddr,
+        identity: TlsIdentity,
+        origin: String,
+        token: String,
+    ) -> Result<SocketAddr, FoxgloveError> {
+        self.0
+            .start_webtransport(addr, identity, origin, token, None)
+    }
+
+    /// Starts a WebTransport listener with opt-in deadline-checked command topics.
+    #[cfg(feature = "webtransport")]
+    pub fn start_webtransport_with_commands(
+        &self,
+        addr: SocketAddr,
+        identity: TlsIdentity,
+        origin: String,
+        token: String,
+        commands: crate::websocket::WebTransportCommands,
+    ) -> Result<SocketAddr, FoxgloveError> {
+        self.0
+            .start_webtransport(addr, identity, origin, token, Some(commands))
+    }
+
     /// Returns the local port that the server is listening on.
     pub fn port(&self) -> u16 {
         self.1.port()

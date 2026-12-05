@@ -20,8 +20,9 @@ use crate::websocket::connected_client::ShutdownReason;
 use crate::websocket::streams::{Acceptor, StreamConfiguration, TlsIdentity};
 use crate::{Context, FoxgloveError};
 
-use super::connected_client::ConnectedClient;
+use super::connected_client::{ConnectedClient, Transport};
 use super::cow_vec::CowVec;
+use super::handshake::Subprotocol;
 use super::service::{Service, ServiceId, ServiceMap};
 use super::ws_protocol::server::PlaybackState;
 use super::ws_protocol::server::{
@@ -206,6 +207,8 @@ pub(crate) struct Server {
     parameter_handler: Option<Arc<dyn ParameterHandler>>,
     /// Client tasks.
     tasks: parking_lot::Mutex<Option<JoinSet<()>>>,
+    #[cfg(feature = "webtransport")]
+    webtransport_started: std::sync::atomic::AtomicBool,
     /// Configuration to support TLS streams when enabled.
     stream_config: StreamConfiguration,
     #[cfg(feature = "websocket-tls")]
@@ -294,6 +297,8 @@ impl Server {
             fetch_asset_handler: opts.fetch_asset_handler,
             parameter_handler: opts.parameter_handler,
             tasks: parking_lot::Mutex::default(),
+            #[cfg(feature = "webtransport")]
+            webtransport_started: std::sync::atomic::AtomicBool::new(false),
             stream_config,
             #[cfg(feature = "websocket-tls")]
             command_freshness: opts.command_freshness.map(Arc::new),
@@ -613,7 +618,7 @@ impl Server {
     }
 
     /// Builds a server info message.
-    fn server_info(&self) -> ServerInfo {
+    pub(super) fn server_info(&self, webtransport: bool, permits_datagrams: bool) -> ServerInfo {
         let mut metadata = self.server_info.clone();
         if metadata.contains_key("fg-library") {
             tracing::warn!("Overwriting reserved server_info key 'fg-library'");
@@ -624,6 +629,9 @@ impl Server {
             .with_capabilities(
                 self.capabilities
                     .iter()
+                    .filter(|cap| {
+                        !webtransport || (permits_datagrams && **cap == Capability::ClientPublish)
+                    })
                     .flat_map(Capability::as_protocol_capabilities)
                     .copied(),
             )
@@ -641,10 +649,18 @@ impl Server {
     pub fn clear_session(&self, new_session_id: Option<String>) {
         *self.session_id.write() = new_session_id.unwrap_or_else(Self::generate_session_id);
 
-        let message = self.server_info();
+        let message = self.server_info(false, false);
+        let subscriptions = self.server_info(true, false);
+        let commands = self.server_info(true, true);
         let clients = self.clients.get();
         for client in clients.iter() {
-            client.send_server_info(&message);
+            client.send_server_info(if client.permits_datagrams() {
+                &commands
+            } else if client.is_webtransport() {
+                &subscriptions
+            } else {
+                &message
+            });
         }
     }
 
@@ -669,17 +685,59 @@ impl Server {
             return;
         };
 
-        let message = Message::from(&self.server_info());
+        let message = Message::from(&self.server_info(false, false));
         if let Err(err) = ws_stream.send(message).await {
             // ServerInfo is required; do not store this client.
             tracing::error!("Failed to send required server info: {err}");
             return;
         }
 
+        self.run_client(Transport::WebSocket(Box::new(ws_stream)), subprotocol, addr)
+            .await;
+    }
+
+    #[cfg(feature = "webtransport")]
+    pub fn start_webtransport(
+        &self,
+        addr: SocketAddr,
+        identity: super::TlsIdentity,
+        origin: String,
+        token: String,
+        commands: Option<super::WebTransportCommands>,
+    ) -> Result<SocketAddr, FoxgloveError> {
+        use std::sync::atomic::Ordering;
+        if commands.as_ref().is_some_and(|policy| {
+            policy.is_empty() || !self.has_capability(Capability::ClientPublish)
+        }) {
+            return Err(FoxgloveError::ConfigurationError(
+                "WebTransport commands require clientPublish and a topic allowlist".into(),
+            ));
+        }
+        let mut tasks = self.tasks.lock();
+        let tasks = tasks.as_mut().ok_or(FoxgloveError::SinkClosed)?;
+        if self.webtransport_started.load(Ordering::Relaxed) {
+            return Err(FoxgloveError::ServerAlreadyStarted);
+        }
+        let _guard = self.runtime.enter();
+        let listener = super::webtransport::Listener::new(addr, identity, origin, token, commands)?;
+        let addr = listener.local_addr()?;
+        self.webtransport_started.store(true, Ordering::Relaxed);
+        let server = self.arc();
+        let cancelled = self.cancellation_token.clone();
+        tasks.spawn(async move { listener.run(server, cancelled).await });
+        Ok(addr)
+    }
+
+    pub(super) async fn run_client(
+        &self,
+        transport: Transport,
+        subprotocol: Subprotocol,
+        addr: SocketAddr,
+    ) {
         let client = ConnectedClient::new(
             &self.context,
             &self.weak_self,
-            ws_stream,
+            transport,
             subprotocol,
             addr,
             self.message_backlog_size as usize,
@@ -714,6 +772,9 @@ impl Server {
         }
 
         // Advertise services.
+        if client.is_webtransport() {
+            return;
+        }
         let services: Vec<_> = self.services.read().values().cloned().collect();
         let msg = advertise::advertise_services(services.iter().map(|s| s.as_ref()));
         if msg.services.is_empty() {
@@ -816,7 +877,7 @@ impl Server {
         }
 
         let clients = self.clients.get();
-        for client in clients.iter() {
+        for client in clients.iter().filter(|client| !client.is_webtransport()) {
             for (name, id) in &new_names {
                 tracing::debug!(
                     "Advertising service {name} with id {id} to client {}",
@@ -852,7 +913,7 @@ impl Server {
         let msg = UnadvertiseServices::new(old_services.keys().map(|&id| id.into()));
 
         let clients = self.clients.get();
-        for client in clients.iter() {
+        for client in clients.iter().filter(|client| !client.is_webtransport()) {
             for (id, name) in &old_services {
                 tracing::debug!(
                     "Unadvertising service {name} with id {id} to client {}",

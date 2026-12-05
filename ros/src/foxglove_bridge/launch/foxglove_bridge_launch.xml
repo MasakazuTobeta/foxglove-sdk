@@ -5,6 +5,13 @@
   <arg name="tls"                             default="false" />
   <arg name="certfile"                        default="" />
   <arg name="keyfile"                         default="" />
+  <arg name="webtransport" default="false" />
+  <arg name="webtransport_address" default="127.0.0.1" />
+  <arg name="webtransport_port" default="8766" />
+  <arg name="webtransport_origin" default="" />
+  <arg name="webtransport_certfile" default="" />
+  <arg name="webtransport_keyfile" default="" />
+  <arg name="webtransport_token_file" default="" />
   <arg name="topic_whitelist"                 default="['.*']" />
   <arg name="param_whitelist"                 default="['.*']" />
   <arg name="service_whitelist"               default="['.*']" />
@@ -42,6 +49,13 @@
     <param name="tls"                             value="$(var tls)" />
     <param name="certfile"                        value="$(var certfile)" />
     <param name="keyfile"                         value="$(var keyfile)" />
+    <param name="webtransport" value="$(var webtransport)" />
+    <param name="webtransport_address" value="$(var webtransport_address)" />
+    <param name="webtransport_port" value="$(var webtransport_port)" />
+    <param name="webtransport_origin" value="$(var webtransport_origin)" />
+    <param name="webtransport_certfile" value="$(var webtransport_certfile)" />
+    <param name="webtransport_keyfile" value="$(var webtransport_keyfile)" />
+    <param name="webtransport_token_file" value="$(var webtransport_token_file)" />
     <param name="topic_whitelist"                 value="$(var topic_whitelist)" />
     <param name="service_whitelist"               value="$(var service_whitelist)" />
     <param name="param_whitelist"                 value="$(var param_whitelist)" />

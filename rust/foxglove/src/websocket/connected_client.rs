@@ -6,14 +6,11 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use bimap::BiHashMap;
 use flume::TrySendError;
 use send_lossy::SendLossyResult;
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::sink_channel_filter::SinkChannelFilter;
 use crate::websocket::PlaybackControlRequest;
-use crate::websocket::streams::ServerStream;
 use crate::{ChannelId, Context, FoxgloveError, Metadata, RawChannel, Sink, SinkId};
 
 use self::ws_protocol::server::advertise_schema_table::SchemaTable;
@@ -37,15 +34,10 @@ use crate::remote_common::semaphore::Semaphore;
 mod poller;
 mod send_lossy;
 
-use poller::Poller;
-
 #[cfg(feature = "websocket-tls")]
 use super::command_freshness::{CommandSession, FreshnessControl};
-#[derive(Default)]
-struct FreshnessState {
-    #[cfg(feature = "websocket-tls")]
-    session: Option<CommandSession>,
-}
+pub(super) use poller::Transport;
+use poller::{Inbound, Poller};
 
 const MAX_SEND_RETRIES: usize = 10;
 const ADVERTISE_CHANNEL_BATCH_SIZE: usize = 100;
@@ -72,6 +64,8 @@ pub(super) struct ConnectedClient {
     sink_id: SinkId,
     /// The subprotocol negotiated during the handshake.
     subprotocol: Subprotocol,
+    webtransport: bool,
+    permits_datagrams: bool,
     channel_filter: Option<Arc<dyn SinkChannelFilter>>,
     context: Weak<Context>,
     poller: parking_lot::Mutex<Option<Poller>>,
@@ -174,7 +168,7 @@ impl ConnectedClient {
     pub fn new(
         context: &Weak<Context>,
         server: &Weak<Server>,
-        websocket: WebSocketStream<ServerStream<TcpStream>>,
+        transport: Transport,
         subprotocol: Subprotocol,
         addr: SocketAddr,
         message_backlog_size: usize,
@@ -189,10 +183,12 @@ impl ConnectedClient {
             weak_self: weak_self.clone(),
             sink_id: SinkId::next(),
             subprotocol,
+            webtransport: transport.is_webtransport(),
+            permits_datagrams: transport.permits_datagrams(),
             context: context.clone(),
             channel_filter,
             poller: parking_lot::Mutex::new(Some(Poller::new(
-                websocket,
+                transport,
                 data_plane_rx.clone(),
                 control_plane_rx,
                 shutdown_rx,
@@ -214,6 +210,14 @@ impl ConnectedClient {
 
     pub fn id(&self) -> ClientId {
         self.id
+    }
+
+    pub(super) fn is_webtransport(&self) -> bool {
+        self.webtransport
+    }
+
+    pub(super) fn permits_datagrams(&self) -> bool {
+        self.permits_datagrams
     }
 
     pub fn sink_id(&self) -> SinkId {
@@ -254,16 +258,18 @@ impl ConnectedClient {
     /// Handle a text or binary message sent from the client.
     ///
     /// Standard protocol messages (such as Close) should be handled upstream.
-    fn handle_message(&self, message: Message, freshness: &mut FreshnessState) {
+    fn handle_message(&self, message: Message, _inbound: &mut Inbound) {
         let Some(server) = self.server.upgrade() else {
             return;
         };
         #[cfg(feature = "websocket-tls")]
-        if let Some(policy) = &server.command_freshness
-            && self.handle_freshness(&message, policy, &mut freshness.session)
+        if !self.webtransport
+            && let Some(policy) = &server.command_freshness
+            && self.handle_freshness(&message, policy, &mut _inbound.freshness)
         {
             return;
         }
+
         let msg = match ClientMessage::try_from(&message) {
             Ok(m) => m,
             Err(ParseError::EmptyBinaryMessage) => {
@@ -282,13 +288,38 @@ impl ConnectedClient {
             }
         };
 
+        #[cfg(feature = "webtransport")]
+        if let Some(commands) = &mut _inbound.commands {
+            match msg {
+                ClientMessage::Advertise(message) => {
+                    self.advertise_command_channels(&server, message, commands);
+                    return;
+                }
+                ClientMessage::Unadvertise(message) => {
+                    self.on_unadvertise(server, message);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if self.webtransport
+            && !matches!(
+                msg,
+                ClientMessage::Subscribe(_) | ClientMessage::Unsubscribe(_)
+            )
+        {
+            self.send_error("This message is not supported on the WebTransport stream".to_string());
+            return;
+        }
+
         match msg {
             ClientMessage::Subscribe(msg) => self.on_subscribe(server, msg),
             ClientMessage::Unsubscribe(msg) => self.on_unsubscribe(msg),
-            ClientMessage::Advertise(msg) => self.on_advertise(server, msg, freshness),
+            ClientMessage::Advertise(msg) => self.on_advertise(server, msg, _inbound),
             ClientMessage::Unadvertise(msg) => {
                 #[cfg(feature = "websocket-tls")]
-                if let Some(session) = freshness.session.as_mut() {
+                if let Some(session) = _inbound.freshness.as_mut() {
                     for &id in &msg.channel_ids {
                         session.retire(ClientChannelId::new(id));
                     }
@@ -443,7 +474,7 @@ impl ConnectedClient {
         &self,
         server: Arc<Server>,
         message: ws_protocol::client::Advertise,
-        _freshness: &mut FreshnessState,
+        _inbound: &mut Inbound,
     ) {
         if !server.has_capability(Capability::ClientPublish) {
             self.send_error("Server does not support clientPublish capability".to_string());
@@ -464,50 +495,101 @@ impl ConnectedClient {
         let mut accepted = Vec::new();
         for channel in channels {
             #[cfg(feature = "websocket-tls")]
-            if _freshness
-                .session
+            if _inbound
+                .freshness
                 .as_ref()
                 .is_some_and(|session| session.is_reserved(channel.id))
             {
                 self.send_warning("A deadline command channel ID cannot be reused".to_string());
                 continue;
             }
-            // Using a limited scope here to avoid holding the lock on advertised_channels while calling on_client_advertise
-            let client_channel = {
-                match self.advertised_channels.lock().entry(channel.id) {
-                    Entry::Occupied(_) => {
-                        self.send_warning(format!(
-                            "Client is already advertising channel: {}; ignoring advertisement",
-                            channel.id
-                        ));
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        let client_channel = Arc::new(channel);
-                        entry.insert(client_channel.clone());
-                        client_channel
-                    }
-                }
-            };
-
-            // Call the handler after releasing the advertised_channels lock
-            if let Some(handler) = server.listener() {
-                handler.on_client_advertise(Client::new(self), &client_channel);
-            }
+            let _registered = self.register_client_channel(&server, channel);
             #[cfg(feature = "websocket-tls")]
-            if let Some(session) = _freshness.session.as_mut()
-                && session.can_register(&client_channel)
-                && session.register(Client::new(self), &client_channel)
+            if let Some(session) = _inbound.freshness.as_mut()
+                && let Some(channel) = _registered
+                && session.can_register(&channel)
+                && session.register(Client::new(self), &channel)
             {
-                accepted.push(u32::from(client_channel.id));
+                accepted.push(u32::from(channel.id));
             }
         }
         #[cfg(feature = "websocket-tls")]
-        if _freshness.session.is_some() {
+        if _inbound.freshness.is_some() {
             self.send_control_msg(Message::text(
                 serde_json::json!({"op":"command_advertised","channelIds":accepted}).to_string(),
             ));
         }
+    }
+
+    #[cfg(feature = "webtransport")]
+    fn advertise_command_channels(
+        &self,
+        server: &Server,
+        message: ws_protocol::client::Advertise,
+        commands: &mut super::webtransport_commands::DatagramSession,
+    ) {
+        let mut accepted = Vec::new();
+        for channel in message.channels {
+            let Ok(channel) = ClientChannel::try_from(channel) else {
+                continue;
+            };
+            let id = channel.id;
+            if commands.freshness.can_register(&channel)
+                && let Some(channel) = self.register_client_channel(server, channel)
+                && commands.freshness.register(Client::new(self), &channel)
+            {
+                accepted.push(u32::from(id));
+            }
+        }
+        self.send_control_msg(Message::text(
+            serde_json::json!({"op":"wt_advertised","channelIds":accepted}).to_string(),
+        ));
+    }
+
+    #[cfg(feature = "webtransport")]
+    fn handle_datagram(
+        &self,
+        commands: &mut super::webtransport_commands::DatagramSession,
+        packet: &[u8],
+    ) {
+        let Some((message, deadline)) = commands.command(packet, std::time::Instant::now()) else {
+            return;
+        };
+        let id = ClientChannelId::new(message.channel_id);
+        let channel = self.advertised_channels.lock().get(&id).cloned();
+        if let Some(channel) = channel {
+            commands
+                .freshness
+                .deliver(Client::new(self), &channel, &message.data, &deadline);
+        }
+    }
+
+    fn register_client_channel(
+        &self,
+        server: &Server,
+        channel: ClientChannel,
+    ) -> Option<Arc<ClientChannel>> {
+        let client_channel = {
+            match self.advertised_channels.lock().entry(channel.id) {
+                Entry::Occupied(_) => {
+                    self.send_warning(format!(
+                        "Client is already advertising channel: {}; ignoring advertisement",
+                        channel.id
+                    ));
+                    return None;
+                }
+                Entry::Vacant(entry) => {
+                    let client_channel = Arc::new(channel);
+                    entry.insert(client_channel.clone());
+                    client_channel
+                }
+            }
+        };
+
+        if let Some(handler) = server.listener() {
+            handler.on_client_advertise(Client::new(self), &client_channel);
+        }
+        Some(client_channel)
     }
 
     #[cfg(feature = "websocket-tls")]

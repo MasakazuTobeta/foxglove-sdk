@@ -100,6 +100,11 @@ impl CommandSession {
         })
     }
 
+    #[cfg(feature = "webtransport")]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(super) fn ready(&self) -> serde_json::Value {
         serde_json::json!({
             "op": "command_freshness",

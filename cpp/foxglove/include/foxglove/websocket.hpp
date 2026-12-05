@@ -24,6 +24,7 @@
 enum foxglove_error : uint8_t;
 struct foxglove_websocket_server;
 struct foxglove_command_deadline;
+struct foxglove_webtransport_deadline;
 struct foxglove_connection_graph;
 struct foxglove_client;
 
@@ -335,6 +336,15 @@ struct WebSocketServerOptions {
   // New fields are appended last so that adding them preserves the layout of pre-existing fields.
 };
 
+/// @brief TLS and authentication settings for an optional WebTransport listener.
+struct WebTransportServerOptions {
+  std::string host = "127.0.0.1";
+  uint16_t port = 0;
+  TlsIdentity tls_identity;
+  std::string origin;
+  std::string token;
+};
+
 /// A borrowed command deadline. Use it only during the command callback.
 class CommandDeadline final {
 public:
@@ -365,6 +375,29 @@ struct CommandFreshnessOptions {
   CommandFreshnessRegistrationCheck isRegistered;
 };
 
+/// A borrowed command deadline. Use it only during the command callback.
+class WebTransportDeadline final {
+public:
+  WebTransportDeadline(const WebTransportDeadline&) = delete;
+  WebTransportDeadline& operator=(const WebTransportDeadline&) = delete;
+
+  [[nodiscard]] bool isFresh() const;
+
+private:
+  friend class WebSocketServer;
+  explicit WebTransportDeadline(const foxglove_webtransport_deadline* deadline)
+      : deadline_(deadline) {}
+
+  const foxglove_webtransport_deadline* deadline_;
+};
+
+using WebTransportCommandHandler = std::function<void(
+  uint32_t client_id, uint32_t client_channel_id, const std::byte* data, size_t size,
+  const WebTransportDeadline& deadline
+)>;
+using WebTransportRegistrationCheck =
+  std::function<bool(uint32_t client_id, uint32_t client_channel_id)>;
+
 /// @brief A WebSocket server for visualization in Foxglove.
 ///
 /// After your server is started, you can open the Foxglove app to visualize your data. See
@@ -383,6 +416,16 @@ public:
   static FoxgloveResult<WebSocketServer> create(
     WebSocketServerOptions&& options, CommandFreshnessOptions commandFreshness
   );
+  /// Start a WebTransport listener and return its bound UDP port. Uses the existing callbacks.
+  [[nodiscard]] FoxgloveResult<uint16_t> startWebTransport(const WebTransportServerOptions& options
+  ) const;
+
+  /// Start WebTransport with command datagrams enabled for the exact ROS topic names.
+  /// Recheck the borrowed deadline immediately before publishing in the command callback.
+  [[nodiscard]] FoxgloveResult<uint16_t> startWebTransportWithCommands(
+    const WebTransportServerOptions& options, const std::vector<std::string>& topics,
+    WebTransportCommandHandler handler, WebTransportRegistrationCheck isRegistered = {}
+  ) const;
 
   /// Get the port on which the server is listening.
   [[nodiscard]] uint16_t port() const;

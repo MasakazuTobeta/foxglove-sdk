@@ -166,6 +166,15 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
 
   declareParameters(this);
 
+  const bool useWebTransport = this->get_parameter(PARAM_WEBTRANSPORT).as_bool();
+  const auto webTransportCommandTopics =
+    this->get_parameter(PARAM_WEBTRANSPORT_COMMAND_TOPICS).as_string_array();
+#ifndef FOXGLOVE_WEBTRANSPORT
+  if (useWebTransport) {
+    throw std::invalid_argument("WebTransport is disabled in this build");
+  }
+#endif
+
   const auto port = static_cast<uint16_t>(
     std::clamp(this->get_parameter(PARAM_PORT).as_int(), int64_t{0}, int64_t{65535}));
   const auto address = this->get_parameter(PARAM_ADDRESS).as_string();
@@ -221,8 +230,16 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
       (!useTls || !hasCapability(_capabilities, foxglove::WebSocketServerCapabilities::ClientPublish))) {
     throw std::invalid_argument("command_freshness_topics requires TLS and clientPublish");
   }
-  for (const auto& topic : freshnessTopics) {
-    _freshnessProtectedTopics.insert(get_node_topics_interface()->resolve_topic_name(topic));
+  if (!webTransportCommandTopics.empty() &&
+      (!useWebTransport ||
+       !hasCapability(_capabilities, foxglove::WebSocketServerCapabilities::ClientPublish))) {
+    throw std::invalid_argument(
+      "webtransport_command_topics requires webtransport and the clientPublish capability");
+  }
+  for (const auto* topics : {&freshnessTopics, &webTransportCommandTopics}) {
+    for (const auto& topic : *topics) {
+      _freshnessProtectedTopics.insert(get_node_topics_interface()->resolve_topic_name(topic));
+    }
   }
   sdkServerOptions.host = address;
   sdkServerOptions.port = port;
@@ -331,6 +348,7 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
 
   // Constructing an SDK server also starts it listening automatically
   _server = std::make_unique<foxglove::WebSocketServer>(std::move(maybeSdkServer.value()));
+
   this->set_parameter(rclcpp::Parameter{PARAM_PORT, _server->port()});
   RCLCPP_INFO(this->get_logger(), "Server listening on port %d", _server->port());
 
@@ -505,6 +523,59 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
     }
     _gateway = std::make_unique<foxglove::RemoteAccessGateway>(std::move(maybeGateway.value()));
     RCLCPP_INFO(this->get_logger(), "Remote access gateway started");
+  }
+#endif
+
+#ifdef FOXGLOVE_WEBTRANSPORT
+  if (useWebTransport) {
+    foxglove::WebTransportServerOptions webTransportOptions;
+    webTransportOptions.host = this->get_parameter(PARAM_WEBTRANSPORT_ADDRESS).as_string();
+    const auto webTransportPort = this->get_parameter(PARAM_WEBTRANSPORT_PORT).as_int();
+    if (webTransportPort < 0 || webTransportPort > 65535) {
+      throw std::invalid_argument("webtransport_port must be between 0 and 65535");
+    }
+    webTransportOptions.port = static_cast<uint16_t>(webTransportPort);
+    webTransportOptions.origin = this->get_parameter(PARAM_WEBTRANSPORT_ORIGIN).as_string();
+    webTransportOptions.tls_identity.cert =
+      readFile(this->get_parameter(PARAM_WEBTRANSPORT_CERTFILE).as_string());
+    webTransportOptions.tls_identity.key =
+      readFile(this->get_parameter(PARAM_WEBTRANSPORT_KEYFILE).as_string());
+    const auto tokenFile = this->get_parameter(PARAM_WEBTRANSPORT_TOKEN_FILE).as_string();
+    std::ifstream tokenStream(tokenFile, std::ios::binary);
+    constexpr std::streamsize maxTokenFileBytes = 4096;
+    std::string token(static_cast<size_t>(maxTokenFileBytes + 1), '\0');
+    tokenStream.read(token.data(), maxTokenFileBytes + 1);
+    const auto size = tokenStream.gcount();
+    if (tokenStream.bad() || size == 0 || size > maxTokenFileBytes) {
+      throw std::invalid_argument("WebTransport token file must contain 1 to 4096 bytes");
+    }
+    token.resize(static_cast<size_t>(size));
+    const auto lastTokenByte = token.find_last_not_of("\r\n");
+    if (lastTokenByte == std::string::npos) {
+      throw std::invalid_argument("WebTransport token file contains no token");
+    }
+    token.resize(lastTokenByte + 1);
+    webTransportOptions.token = std::move(token);
+    const auto result = webTransportCommandTopics.empty()
+                          ? _server->startWebTransport(webTransportOptions)
+                          : _server->startWebTransportWithCommands(
+                              webTransportOptions, webTransportCommandTopics,
+                              [this](ClientId clientId, ChannelId channelId, const std::byte* data,
+                                     size_t size, const foxglove::WebTransportDeadline& deadline) {
+                                clientMessage(clientId, channelId, data, size, [this, &deadline] {
+                                  return !_shuttingDown && deadline.isFresh();
+                                });
+                              },
+                              [this](ClientId clientId, ChannelId channelId) {
+                                std::lock_guard<std::mutex> lock(_clientAdvertisementsMutex);
+                                return _clientAdvertisedTopics.count({channelId, clientId}) != 0;
+                              });
+    if (!result.has_value()) {
+      throw std::runtime_error(std::string("Failed to start WebTransport listener: ") +
+                               foxglove::strerror(result.error()));
+    }
+    RCLCPP_INFO(this->get_logger(), "WebTransport listening on %s:%u/udp",
+                webTransportOptions.host.c_str(), static_cast<unsigned>(result.value()));
   }
 #endif
 

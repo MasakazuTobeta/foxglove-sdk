@@ -23,6 +23,7 @@ _remote-common = [
   "dep:serde_with",
 ]
 websocket = ["_remote-common", "dep:tokio-tungstenite"]
+webtransport = ["websocket-tls", "dep:subtle", "dep:wtransport", "tokio-util/codec"]
 live_visualization = ["websocket"]
 remote-access = [
   "_remote-common",
@@ -54,8 +55,8 @@ websocket-tls = [
 # for targets where building aws-lc-sys is impractical. These features are
 # mutually exclusive when a TLS-using feature is enabled: see `src/crypto.rs`.
 # To use `ring`, disable default features and select it explicitly.
-aws-lc-rs = ["rustls?/aws-lc-rs", "tokio-rustls?/aws-lc-rs"]
-ring = ["rustls?/ring", "tokio-rustls?/ring"]
+aws-lc-rs = ["rustls?/aws-lc-rs", "tokio-rustls?/aws-lc-rs", "wtransport?/aws-lc-rs"]
+ring = ["rustls?/ring", "tokio-rustls?/ring", "wtransport?/ring"]
 
 stream = ["dep:futures", "dep:tokio"]
 data_provider = ["remote_data_loader_backend"]
@@ -106,6 +107,7 @@ full = [
   "sysinfo",
   "websocket",
   "websocket-tls",
+  "webtransport",
   "zstd",
 ]
 
@@ -154,6 +156,7 @@ serde_with = { workspace = true, optional = true }
 serde.workspace = true
 smallvec = "1.15.1"
 smallbytes = "0.1.0"
+subtle = { version = "2.6", optional = true }
 sysinfo = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio-rustls = { version = "0.26.0", optional = true, default-features = false, features = [
@@ -165,6 +168,7 @@ tokio-util = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
 urlencoding = "2.1.3"
+wtransport = { version = "0.7.1", default-features = false, optional = true }
 
 # img2yuv dependencies
 image = { version = "0.25.9", default-features = false, optional = true }

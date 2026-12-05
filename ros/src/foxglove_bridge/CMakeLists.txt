@@ -58,6 +58,10 @@ option(FOXGLOVE_BRIDGE_COMMAND_FRESHNESS "Build with WSS command freshness suppo
 if(FOXGLOVE_BRIDGE_COMMAND_FRESHNESS AND NOT FETCHCONTENT_SOURCE_DIR_FOXGLOVE_SDK)
   message(FATAL_ERROR "Command freshness requires a local Foxglove SDK distribution")
 endif()
+option(FOXGLOVE_WEBTRANSPORT "Build with experimental WebTransport support" OFF)
+if(FOXGLOVE_WEBTRANSPORT AND NOT FETCHCONTENT_SOURCE_DIR_FOXGLOVE_SDK)
+  message(FATAL_ERROR "WebTransport requires a local SDK dist built with FOXGLOVE_WEBTRANSPORT=ON")
+endif()
 
 if(FOXGLOVE_BRIDGE_REMOTE_ACCESS AND _glibc_too_old)
   message(WARNING "FOXGLOVE_BRIDGE_REMOTE_ACCESS=ON but build host has glibc ${_glibc_version} (< 2.35); the link step is likely to fail.")
@@ -198,6 +202,9 @@ endif()
 
 if(FOXGLOVE_BRIDGE_COMMAND_FRESHNESS)
   target_compile_definitions(foxglove_bridge_component PRIVATE FOXGLOVE_BRIDGE_COMMAND_FRESHNESS)
+endif()
+if(FOXGLOVE_WEBTRANSPORT)
+  target_compile_definitions(foxglove_bridge_component PRIVATE FOXGLOVE_WEBTRANSPORT)
 endif()
 
 target_link_libraries(foxglove_bridge_component

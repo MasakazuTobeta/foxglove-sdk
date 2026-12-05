@@ -319,6 +319,39 @@ TEST_CASE("Command freshness requires TLS and releases rejected callbacks") {
   REQUIRE_FALSE(foxglove_command_deadline_is_fresh(nullptr));
 }
 
+TEST_CASE("Invalid WebTransport configuration leaves the WebSocket listener active") {
+  auto server = startServer(foxglove::Context::create());
+  const auto port = server.port();
+  foxglove::WebTransportServerOptions options;
+  REQUIRE_FALSE(server.startWebTransport(options).has_value());
+  REQUIRE(port != 0);
+  REQUIRE(server.port() == port);
+  REQUIRE(server.stop() == foxglove::FoxgloveError::Ok);
+}
+
+TEST_CASE("Rejected WebTransport command listener releases its callback") {
+  auto server = startServer(foxglove::Context::create());
+  const auto port = server.port();
+  const auto state = std::make_shared<int>(0);
+  const auto result = server.startWebTransportWithCommands(
+    {},
+    {"/bench/command"},
+    [state](uint32_t, uint32_t, const std::byte*, size_t, const foxglove::WebTransportDeadline&) {
+      ++*state;
+    },
+    [state](uint32_t, uint32_t) {
+      ++*state;
+      return false;
+    }
+  );
+  REQUIRE_FALSE(result.has_value());
+  REQUIRE(state.use_count() == 1);
+  REQUIRE(*state == 0);
+  REQUIRE(server.port() == port);
+  REQUIRE_FALSE(foxglove_webtransport_deadline_is_fresh(nullptr));
+  REQUIRE(server.stop() == foxglove::FoxgloveError::Ok);
+}
+
 TEST_CASE("name is not valid utf-8") {
   foxglove::WebSocketServerOptions options;
   options.name = "\x80\x80\x80\x80";
