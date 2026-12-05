@@ -22,6 +22,7 @@ constexpr char PARAM_WEBTRANSPORT_ORIGIN[] = "webtransport_origin";
 constexpr char PARAM_WEBTRANSPORT_CERTFILE[] = "webtransport_certfile";
 constexpr char PARAM_WEBTRANSPORT_KEYFILE[] = "webtransport_keyfile";
 constexpr char PARAM_WEBTRANSPORT_TOKEN_FILE[] = "webtransport_token_file";
+constexpr char PARAM_WEBTRANSPORT_COMMAND_TOPICS[] = "webtransport_command_topics";
 constexpr char PARAM_MIN_QOS_DEPTH[] = "min_qos_depth";
 constexpr char PARAM_MAX_QOS_DEPTH[] = "max_qos_depth";
 constexpr char PARAM_BEST_EFFORT_QOS_TOPIC_WHITELIST[] = "best_effort_qos_topic_whitelist";

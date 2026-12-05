@@ -96,6 +96,15 @@ void declareParameters(rclcpp::Node* node) {
   declareWebTransportString(PARAM_WEBTRANSPORT_TOKEN_FILE, "",
                             "WebTransport authentication token file");
 
+  auto commandTopicsDescription = rcl_interfaces::msg::ParameterDescriptor{};
+  commandTopicsDescription.name = PARAM_WEBTRANSPORT_COMMAND_TOPICS;
+  commandTopicsDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING_ARRAY;
+  commandTopicsDescription.description =
+    "Exact ROS topics permitted for WebTransport command datagrams";
+  commandTopicsDescription.read_only = true;
+  node->declare_parameter(PARAM_WEBTRANSPORT_COMMAND_TOPICS, std::vector<std::string>{},
+                          commandTopicsDescription);
+
   auto minQosDepthDescription = rcl_interfaces::msg::ParameterDescriptor{};
   minQosDepthDescription.name = PARAM_MIN_QOS_DEPTH;
   minQosDepthDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER;

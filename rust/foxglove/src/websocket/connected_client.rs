@@ -34,8 +34,8 @@ use crate::remote_common::semaphore::Semaphore;
 mod poller;
 mod send_lossy;
 
-use poller::Poller;
 pub(super) use poller::Transport;
+use poller::{Inbound, Poller};
 
 const MAX_SEND_RETRIES: usize = 10;
 const ADVERTISE_CHANNEL_BATCH_SIZE: usize = 100;
@@ -62,7 +62,8 @@ pub(super) struct ConnectedClient {
     sink_id: SinkId,
     /// The subprotocol negotiated during the handshake.
     subprotocol: Subprotocol,
-    read_only: bool,
+    webtransport: bool,
+    permits_datagrams: bool,
     channel_filter: Option<Arc<dyn SinkChannelFilter>>,
     context: Weak<Context>,
     poller: parking_lot::Mutex<Option<Poller>>,
@@ -180,7 +181,8 @@ impl ConnectedClient {
             weak_self: weak_self.clone(),
             sink_id: SinkId::next(),
             subprotocol,
-            read_only: transport.is_read_only(),
+            webtransport: transport.is_webtransport(),
+            permits_datagrams: transport.permits_datagrams(),
             context: context.clone(),
             channel_filter,
             poller: parking_lot::Mutex::new(Some(Poller::new(
@@ -208,8 +210,12 @@ impl ConnectedClient {
         self.id
     }
 
-    pub(super) fn is_read_only(&self) -> bool {
-        self.read_only
+    pub(super) fn is_webtransport(&self) -> bool {
+        self.webtransport
+    }
+
+    pub(super) fn permits_datagrams(&self) -> bool {
+        self.permits_datagrams
     }
 
     pub fn sink_id(&self) -> SinkId {
@@ -250,7 +256,7 @@ impl ConnectedClient {
     /// Handle a text or binary message sent from the client.
     ///
     /// Standard protocol messages (such as Close) should be handled upstream.
-    fn handle_message(&self, message: Message) {
+    fn handle_message(&self, message: Message, _inbound: &mut Inbound) {
         let msg = match ClientMessage::try_from(&message) {
             Ok(m) => m,
             Err(ParseError::EmptyBinaryMessage) => {
@@ -273,13 +279,28 @@ impl ConnectedClient {
             return;
         };
 
-        if self.read_only
+        #[cfg(feature = "webtransport")]
+        if let Some(commands) = &mut _inbound.commands {
+            match msg {
+                ClientMessage::Advertise(message) => {
+                    self.advertise_command_channels(&server, message, commands);
+                    return;
+                }
+                ClientMessage::Unadvertise(message) => {
+                    self.on_unadvertise(server, message);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if self.webtransport
             && !matches!(
                 msg,
                 ClientMessage::Subscribe(_) | ClientMessage::Unsubscribe(_)
             )
         {
-            self.send_error("WebTransport supports subscriptions only".to_string());
+            self.send_error("This message is not supported on the WebTransport stream".to_string());
             return;
         }
 
@@ -440,29 +461,77 @@ impl ConnectedClient {
             .collect();
 
         for channel in channels {
-            // Using a limited scope here to avoid holding the lock on advertised_channels while calling on_client_advertise
-            let client_channel = {
-                match self.advertised_channels.lock().entry(channel.id) {
-                    Entry::Occupied(_) => {
-                        self.send_warning(format!(
-                            "Client is already advertising channel: {}; ignoring advertisement",
-                            channel.id
-                        ));
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        let client_channel = Arc::new(channel);
-                        entry.insert(client_channel.clone());
-                        client_channel
-                    }
-                }
-            };
+            let _ = self.register_client_channel(&server, channel);
+        }
+    }
 
-            // Call the handler after releasing the advertised_channels lock
-            if let Some(handler) = server.listener() {
-                handler.on_client_advertise(Client::new(self), &client_channel);
+    #[cfg(feature = "webtransport")]
+    fn advertise_command_channels(
+        &self,
+        server: &Server,
+        message: ws_protocol::client::Advertise,
+        commands: &mut super::webtransport_commands::CommandSession,
+    ) {
+        let mut accepted = Vec::new();
+        for channel in message.channels {
+            let Ok(channel) = ClientChannel::try_from(channel) else {
+                continue;
+            };
+            let id = channel.id;
+            if commands.can_register(&channel)
+                && let Some(channel) = self.register_client_channel(server, channel)
+                && commands.register(Client::new(self), &channel)
+            {
+                accepted.push(u32::from(id));
             }
         }
+        self.send_control_msg(Message::text(
+            serde_json::json!({"op":"wt_advertised","channelIds":accepted}).to_string(),
+        ));
+    }
+
+    #[cfg(feature = "webtransport")]
+    fn handle_datagram(
+        &self,
+        commands: &mut super::webtransport_commands::CommandSession,
+        packet: &[u8],
+    ) {
+        let Some((message, deadline)) = commands.command(packet, std::time::Instant::now()) else {
+            return;
+        };
+        let id = ClientChannelId::new(message.channel_id);
+        let channel = self.advertised_channels.lock().get(&id).cloned();
+        if let Some(channel) = channel {
+            commands.deliver(Client::new(self), &channel, &message.data, &deadline);
+        }
+    }
+
+    fn register_client_channel(
+        &self,
+        server: &Server,
+        channel: ClientChannel,
+    ) -> Option<Arc<ClientChannel>> {
+        let client_channel = {
+            match self.advertised_channels.lock().entry(channel.id) {
+                Entry::Occupied(_) => {
+                    self.send_warning(format!(
+                        "Client is already advertising channel: {}; ignoring advertisement",
+                        channel.id
+                    ));
+                    return None;
+                }
+                Entry::Vacant(entry) => {
+                    let client_channel = Arc::new(channel);
+                    entry.insert(client_channel.clone());
+                    client_channel
+                }
+            }
+        };
+
+        if let Some(handler) = server.listener() {
+            handler.on_client_advertise(Client::new(self), &client_channel);
+        }
+        Some(client_channel)
     }
 
     fn on_unsubscribe(&self, message: ws_protocol::client::Unsubscribe) {

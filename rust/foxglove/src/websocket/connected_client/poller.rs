@@ -10,16 +10,45 @@ use crate::websocket::Status;
 use crate::websocket::streams::ServerStream;
 
 use super::{ConnectedClient, ShutdownReason};
+#[cfg(feature = "webtransport")]
+use crate::websocket::webtransport_commands::CommandSession;
 
 pub(in crate::websocket) enum Transport {
     WebSocket(Box<WebSocketStream<ServerStream<TcpStream>>>),
     #[cfg(feature = "webtransport")]
-    WebTransport(Box<crate::websocket::webtransport::FramedStream>),
+    WebTransport(
+        Box<crate::websocket::webtransport::FramedStream>,
+        Option<Box<CommandSession>>,
+    ),
 }
 
 impl Transport {
-    pub(super) fn is_read_only(&self) -> bool {
+    pub(super) fn is_webtransport(&self) -> bool {
         !matches!(self, Self::WebSocket(_))
+    }
+
+    pub(super) fn permits_datagrams(&self) -> bool {
+        #[cfg(feature = "webtransport")]
+        if matches!(self, Self::WebTransport(_, Some(_))) {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Inbound {
+    #[cfg(feature = "webtransport")]
+    pub(super) commands: Option<Box<CommandSession>>,
+}
+
+impl Inbound {
+    async fn datagram(&self) -> Option<bytes::Bytes> {
+        #[cfg(feature = "webtransport")]
+        if let Some(commands) = &self.commands {
+            return commands.receive().await;
+        }
+        std::future::pending().await
     }
 }
 
@@ -58,6 +87,7 @@ impl Poller {
             Transport::WebSocket(stream) => {
                 Self::run_transport(
                     *stream,
+                    Inbound::default(),
                     client,
                     self.control_plane_rx,
                     self.data_plane_rx,
@@ -66,9 +96,10 @@ impl Poller {
                 .await
             }
             #[cfg(feature = "webtransport")]
-            Transport::WebTransport(stream) => {
+            Transport::WebTransport(stream, commands) => {
                 Self::run_transport(
                     *stream,
+                    Inbound { commands },
                     client,
                     self.control_plane_rx,
                     self.data_plane_rx,
@@ -81,6 +112,7 @@ impl Poller {
 
     async fn run_transport<T, E>(
         transport: T,
+        mut inbound: Inbound,
         client: &ConnectedClient,
         control_plane_rx: flume::Receiver<Message>,
         data_plane_rx: flume::Receiver<Message>,
@@ -94,11 +126,22 @@ impl Poller {
 
         // Handle messages received from the WebSocket.
         let ws_rx_loop = async {
-            while let Some(msg) = ws_rx.next().await {
+            loop {
+                let msg = tokio::select! {
+                    msg = ws_rx.next() => msg,
+                    datagram = inbound.datagram() => {
+                        let Some(_datagram) = datagram else { break; };
+                        #[cfg(feature = "webtransport")]
+                        if let Some(commands) = &mut inbound.commands {
+                            client.handle_datagram(commands, &_datagram);
+                        }
+                        continue;
+                    }
+                };
                 match msg {
-                    Ok(Message::Close(_)) => break,
-                    Ok(msg) => client.handle_message(msg),
-                    Err(err) => tracing::error!("Error receiving from client {addr}: {err}"),
+                    None | Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(msg)) => client.handle_message(msg, &mut inbound),
+                    Some(Err(err)) => tracing::error!("Error receiving from client {addr}: {err}"),
                 }
             }
             tracing::info!("Connection closed by client {addr}");

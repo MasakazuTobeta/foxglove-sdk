@@ -17,8 +17,10 @@ use wtransport::endpoint::endpoint_side::Server as ServerSide;
 use wtransport::stream::BiStream;
 use wtransport::{Endpoint, ServerConfig};
 
+use super::WebTransportCommands;
 use super::connected_client::Transport;
 use super::handshake::Subprotocol;
+use super::webtransport_commands::CommandSession;
 use super::{Server, TlsIdentity};
 use crate::FoxgloveError;
 
@@ -102,6 +104,7 @@ pub(super) struct Listener {
     endpoint: Endpoint<ServerSide>,
     origin: String,
     token: String,
+    commands: Option<Arc<WebTransportCommands>>,
 }
 
 impl Listener {
@@ -110,6 +113,7 @@ impl Listener {
         identity: TlsIdentity,
         origin: String,
         token: String,
+        commands: Option<WebTransportCommands>,
     ) -> Result<Self, FoxgloveError> {
         let valid_origin = origin.parse::<Uri>().ok().is_some_and(|uri| {
             uri.scheme_str() == Some("https")
@@ -150,6 +154,7 @@ impl Listener {
             endpoint,
             origin,
             token,
+            commands: commands.map(Arc::new),
         })
     }
 
@@ -187,13 +192,17 @@ impl Listener {
                                 return None;
                             }
                             stream.codec_mut().max_inbound = MAX_CONTROL_FRAME;
-                            stream.send(Message::text(r#"{"op":"wt_ready"}"#)).await.ok()?;
-                            stream.send(Message::from(&server.server_info(true))).await.ok()?;
-                            Some(stream)
+                            let commands = if let Some(policy) = &listener.commands {
+                                Some(Box::new(CommandSession::new(connection.clone(), Arc::clone(policy))?))
+                            } else { None };
+                            let ready = commands.as_ref().map_or_else(|| serde_json::json!({"op":"wt_ready"}), |commands| commands.ready());
+                            stream.send(Message::text(ready.to_string())).await.ok()?;
+                            stream.send(Message::from(&server.server_info(true, commands.is_some()))).await.ok()?;
+                            Some((stream, commands))
                         }).await;
-                        if let Ok(Some(stream)) = admitted {
+                        if let Ok(Some((stream, commands))) = admitted {
                             server.run_client(
-                                Transport::WebTransport(Box::new(stream)),
+                                Transport::WebTransport(Box::new(stream), commands),
                                 Subprotocol::V1,
                                 connection.remote_address(),
                             ).await;
@@ -227,7 +236,7 @@ mod tests {
     use wtransport::{ClientConfig, Endpoint, endpoint::ConnectOptions, stream::BiStream};
 
     #[tokio::test]
-    async fn webtransport_subscription_and_authorization() {
+    async fn webtransport_subscriptions_and_deadline_commands() {
         timeout(Duration::from_secs(12), async {
             let ctx = Context::new();
             let channel = ChannelBuilder::new("/bench/read")
@@ -282,7 +291,7 @@ mod tests {
                 BiStream::join(client.open_bi().await.expect("open stream").await.expect("stream")),
                 FrameCodec { max_inbound: 1 << 20 },
             );
-            stream.send(Message::text(serde_json::json!({"op":"wt_auth","token":token}).to_string()))
+            stream.send(Message::text(serde_json::json!({"op":"wt_auth","token":&token}).to_string()))
                 .await.expect("authenticate");
             async fn json(stream: &mut super::FramedStream) -> serde_json::Value {
                 let message = stream.next().await.expect("server message").expect("valid frame");
@@ -304,6 +313,81 @@ mod tests {
             let data = stream.next().await.expect("topic data").expect("valid frame");
             let Message::Binary(data) = data else { panic!("expected binary topic data") };
             assert_eq!(&data[13..], b"123");
+            client.close(wtransport::VarInt::from_u32(0), b"");
+            server.stop().wait().await;
+
+            let commands_context = Context::new();
+            let server = WebSocketServer::new()
+                .bind("127.0.0.1", 0)
+                .context(&commands_context)
+                .capabilities([crate::websocket::Capability::ClientPublish])
+                .start().await.expect("command server");
+            let (observed, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+            let policy = crate::websocket::WebTransportCommands::new(
+                ["/bench/command".into()],
+                move |_, channel, data, deadline| {
+                    assert_eq!(channel.topic, "/bench/command");
+                    observed.send((data.to_vec(), deadline.is_fresh())).expect("command evidence");
+                },
+            ).with_registration_check(|_, channel| channel.schema_name != "invalid");
+            let address = server.start_webtransport_with_commands(
+                "127.0.0.1:0".parse().expect("command address"),
+                TlsIdentity { cert: certificate.cert.pem().into_bytes(), key: certificate.signing_key.serialize_pem().into_bytes() },
+                origin.into(), token.clone(), policy,
+            ).expect("command listener");
+            let client = endpoint.connect(
+                ConnectOptions::builder(format!("https://{address}/wt")).add_header("origin", origin).build(),
+            ).await.expect("command session");
+            let mut stream = Framed::new(
+                BiStream::join(client.open_bi().await.expect("open stream").await.expect("command stream")),
+                FrameCodec { max_inbound: 1 << 20 },
+            );
+            stream.send(Message::text(serde_json::json!({"op":"wt_auth","token":token}).to_string()))
+                .await.expect("command authentication");
+            let ready = json(&mut stream).await;
+            assert_eq!(ready["datagramPublish"], true);
+            let session: u64 = ready["commandSession"].as_str().expect("session binding").parse().expect("session id");
+            assert_eq!(json(&mut stream).await["capabilities"], serde_json::json!(["clientPublish"]));
+            stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"},{"id":2,"topic":"/bench/denied","encoding":"json","schemaName":"test"},{"id":3,"topic":"/bench/command","encoding":"json","schemaName":"invalid"}]}"#))
+                .await.expect("register channels");
+            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[1]}));
+
+            use bytes::{BufMut, BytesMut};
+            let payload = bytes::Bytes::from_static(&[1, 1, 0, 0, 0, b'R']);
+            stream.send(Message::Binary(payload)).await.expect("reliable message");
+            assert_eq!(json(&mut stream).await["op"], "status");
+
+            client.send_datagram(br#"{"op":"clock","id":1}"#).expect("clock probe");
+            let clock = client.receive_datagram().await.expect("clock reply");
+            let clock: serde_json::Value = serde_json::from_slice(&clock).expect("clock JSON");
+            let tick = clock["clock_ms"].as_u64().expect("clock tick");
+            let send_command = |session, seq, expiry, channel, value| {
+                let mut packet = BytesMut::new();
+                packet.extend_from_slice(&[0x43, 5]);
+                packet.put_u64(session);
+                packet.put_u32(seq);
+                packet.put_u64(expiry);
+                packet.put_u8(1);
+                packet.put_u32_le(channel);
+                packet.put_u8(value);
+                client.send_datagram(&packet).expect("send command datagram");
+            };
+            send_command(session, 1, tick.saturating_sub(1), 1, b'E');
+            send_command(session ^ 1, 1, tick + 95, 1, b'S');
+            send_command(session, 1, tick + 95, 2, b'D');
+            send_command(session, 1, tick + 95, 3, b'I');
+            send_command(session, 2, tick + 95, 1, b'A');
+            assert_eq!(receipts.recv().await, Some((vec![b'A'], true)));
+            send_command(session, 1, tick + 95, 1, b'O');
+            send_command(session, 2, tick + 95, 1, b'R');
+            send_command(session, 3, tick + 95, 1, b'B');
+            assert_eq!(receipts.recv().await, Some((vec![b'B'], true)));
+            assert!(receipts.try_recv().is_err());
+
+            stream.send(Message::text(r#"{"op":"unadvertise","channelIds":[1]}"#)).await.expect("retire channel");
+            stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"}]}"#))
+                .await.expect("attempt to reuse ID");
+            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[]}));
             client.close(wtransport::VarInt::from_u32(0), b"");
             server.stop().wait().await;
         }).await.expect("WebTransport integration timeout");

@@ -598,7 +598,7 @@ impl Server {
     }
 
     /// Builds a server info message.
-    pub(super) fn server_info(&self, read_only: bool) -> ServerInfo {
+    pub(super) fn server_info(&self, webtransport: bool, permits_datagrams: bool) -> ServerInfo {
         let mut metadata = self.server_info.clone();
         if metadata.contains_key("fg-library") {
             tracing::warn!("Overwriting reserved server_info key 'fg-library'");
@@ -609,7 +609,9 @@ impl Server {
             .with_capabilities(
                 self.capabilities
                     .iter()
-                    .filter(|_| !read_only)
+                    .filter(|cap| {
+                        !webtransport || (permits_datagrams && **cap == Capability::ClientPublish)
+                    })
                     .flat_map(Capability::as_protocol_capabilities)
                     .copied(),
             )
@@ -627,12 +629,15 @@ impl Server {
     pub fn clear_session(&self, new_session_id: Option<String>) {
         *self.session_id.write() = new_session_id.unwrap_or_else(Self::generate_session_id);
 
-        let message = self.server_info(false);
-        let read_only_message = self.server_info(true);
+        let message = self.server_info(false, false);
+        let subscriptions = self.server_info(true, false);
+        let commands = self.server_info(true, true);
         let clients = self.clients.get();
         for client in clients.iter() {
-            client.send_server_info(if client.is_read_only() {
-                &read_only_message
+            client.send_server_info(if client.permits_datagrams() {
+                &commands
+            } else if client.is_webtransport() {
+                &subscriptions
             } else {
                 &message
             });
@@ -660,7 +665,7 @@ impl Server {
             return;
         };
 
-        let message = Message::from(&self.server_info(false));
+        let message = Message::from(&self.server_info(false, false));
         if let Err(err) = ws_stream.send(message).await {
             // ServerInfo is required; do not store this client.
             tracing::error!("Failed to send required server info: {err}");
@@ -678,15 +683,23 @@ impl Server {
         identity: super::TlsIdentity,
         origin: String,
         token: String,
+        commands: Option<super::WebTransportCommands>,
     ) -> Result<SocketAddr, FoxgloveError> {
         use std::sync::atomic::Ordering;
+        if commands.as_ref().is_some_and(|policy| {
+            policy.is_empty() || !self.has_capability(Capability::ClientPublish)
+        }) {
+            return Err(FoxgloveError::ConfigurationError(
+                "WebTransport commands require clientPublish and a topic allowlist".into(),
+            ));
+        }
         let mut tasks = self.tasks.lock();
         let tasks = tasks.as_mut().ok_or(FoxgloveError::SinkClosed)?;
         if self.webtransport_started.load(Ordering::Relaxed) {
             return Err(FoxgloveError::ServerAlreadyStarted);
         }
         let _guard = self.runtime.enter();
-        let listener = super::webtransport::Listener::new(addr, identity, origin, token)?;
+        let listener = super::webtransport::Listener::new(addr, identity, origin, token, commands)?;
         let addr = listener.local_addr()?;
         self.webtransport_started.store(true, Ordering::Relaxed);
         let server = self.arc();
@@ -739,7 +752,7 @@ impl Server {
         }
 
         // Advertise services.
-        if client.is_read_only() {
+        if client.is_webtransport() {
             return;
         }
         let services: Vec<_> = self.services.read().values().cloned().collect();
@@ -844,7 +857,7 @@ impl Server {
         }
 
         let clients = self.clients.get();
-        for client in clients.iter().filter(|client| !client.is_read_only()) {
+        for client in clients.iter().filter(|client| !client.is_webtransport()) {
             for (name, id) in &new_names {
                 tracing::debug!(
                     "Advertising service {name} with id {id} to client {}",
@@ -880,7 +893,7 @@ impl Server {
         let msg = UnadvertiseServices::new(old_services.keys().map(|&id| id.into()));
 
         let clients = self.clients.get();
-        for client in clients.iter().filter(|client| !client.is_read_only()) {
+        for client in clients.iter().filter(|client| !client.is_webtransport()) {
             for (id, name) in &old_services {
                 tracing::debug!(
                     "Unadvertising service {name} with id {id} to client {}",

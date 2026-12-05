@@ -151,9 +151,11 @@ Parameters are provided to configure the behavior of the bridge. These parameter
 
 #### Direct WebTransport
 
-Build the local SDK distribution with `make -C cpp build-dist FOXGLOVE_WEBTRANSPORT=ON FOXGLOVE_REMOTE_ACCESS=OFF` and compile the ROS bridge with `-DFOXGLOVE_WEBTRANSPORT=ON -DFOXGLOVE_BRIDGE_REMOTE_ACCESS=OFF -DFETCHCONTENT_SOURCE_DIR_FOXGLOVE_SDK=/path/to/cpp/dist`. Supply the origin, TLS identity and token file when enabling the listener. WebTransport currently supports topic discovery and subscriptions over a reliable stream. Client publications are disabled for this transport.
+Build the local SDK distribution with `make -C cpp build-dist FOXGLOVE_WEBTRANSPORT=ON FOXGLOVE_REMOTE_ACCESS=OFF` and compile the ROS bridge with `-DFOXGLOVE_WEBTRANSPORT=ON -DFOXGLOVE_BRIDGE_REMOTE_ACCESS=OFF -DFETCHCONTENT_SOURCE_DIR_FOXGLOVE_SDK=/path/to/cpp/dist`. Supply the origin, TLS identity and token file when enabling the listener. The reliable WebTransport stream carries Foxglove control and telemetry. To enable command datagrams, set the ROS string-array parameter `webtransport_command_topics` to exact advertised topic names, such as `["/bench/command"]`, in a ROS parameter file. An empty list disables command datagrams by default. The existing `clientPublish` capability and client topic whitelist still apply. The bridge checks freshness after serialization and immediately before ROS publication. Reliable WebTransport frames cannot publish client messages.
 
-A client opens `/wt` and creates one bidirectional stream. Each frame starts with a one-byte kind (1 for UTF-8 JSON, 2 for binary) and a four-byte big-endian payload length. The first client frame is `{"op":"wt_auth","token":"<64 hex digits>"}`. After `{"op":"wt_ready"}`, the stream carries Foxglove SDK v1 messages and preserves their payloads.
+A client opens `/wt` and creates one bidirectional stream. Each frame starts with a one-byte kind (1 for UTF-8 JSON, 2 for binary) and a four-byte big-endian payload length. The first client frame is `{"op":"wt_auth","token":"<64 hex digits>"}`. After the `wt_ready` reply, the stream carries Foxglove SDK v1 messages.
+
+For command-enabled sessions, `wt_ready` includes `datagramPublish: true` and a decimal `commandSession`. Wait for the channel ID in `wt_advertised` before sending. The ROS bridge acknowledges channels whose publisher was created. DDS discovery can still be in progress. The [browser example](../../examples/webtransport/foxglove-webtransport.mjs) computes a deadline from the input timestamp and a monotonic clock estimate. The server rejects expired commands, older or duplicate sequence numbers, and commands from another session.
 
 #### Capabilities
 

@@ -697,42 +697,278 @@ pub unsafe extern "C" fn foxglove_server_start_webtransport(
     }
     #[cfg(feature = "webtransport")]
     {
-        let Some(server) = server.and_then(FoxgloveWebSocketServer::as_ref) else {
-            return FoxgloveError::SinkClosed;
-        };
         let Some(bound_port) = bound_port else {
             return FoxgloveError::ValueError;
         };
-        if cert.is_null() || cert_len == 0 || key.is_null() || key_len == 0 {
+        let result = unsafe {
+            webtransport_config(
+                server, host, port, cert, cert_len, key, key_len, origin, token,
+            )
+        }
+        .and_then(|(server, addr, identity, origin, token)| {
+            server
+                .start_webtransport(addr, identity, origin, token)
+                .map_err(Into::into)
+        });
+        webtransport_result(result, bound_port)
+    }
+}
+
+/// Borrowed WebTransport command deadline. Valid only during the command callback.
+pub struct FoxgloveWebTransportDeadline {
+    _private: (),
+}
+
+/// Checks whether a borrowed WebTransport command deadline is still in the future.
+/// A null deadline or a build without WebTransport always returns false.
+///
+/// # Safety
+///
+/// A non-null deadline must come from the currently executing WebTransport command callback.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn foxglove_webtransport_deadline_is_fresh(
+    deadline: *const FoxgloveWebTransportDeadline,
+) -> bool {
+    #[cfg(feature = "webtransport")]
+    {
+        let deadline = deadline.cast::<foxglove::websocket::WebTransportDeadline>();
+        unsafe { deadline.as_ref() }.is_some_and(|deadline| deadline.is_fresh())
+    }
+    #[cfg(not(feature = "webtransport"))]
+    {
+        let _ = deadline;
+        false
+    }
+}
+
+/// Callbacks owned by the WebTransport command listener.
+#[repr(C)]
+pub struct FoxgloveWebTransportCommandCallbacks {
+    pub context: *const c_void,
+    pub on_command: Option<
+        unsafe extern "C" fn(
+            context: *const c_void,
+            client_id: u32,
+            client_channel_id: u32,
+            payload: *const u8,
+            payload_len: usize,
+            deadline: *const FoxgloveWebTransportDeadline,
+        ),
+    >,
+    pub free_context: Option<unsafe extern "C" fn(context: *const c_void)>,
+    /// Optional check after the standard advertise callback completes.
+    pub is_registered: Option<
+        unsafe extern "C" fn(
+            context: *const c_void,
+            client_id: u32,
+            client_channel_id: u32,
+        ) -> bool,
+    >,
+}
+
+// Safety: The caller promises the context and callbacks are thread-safe.
+unsafe impl Send for FoxgloveWebTransportCommandCallbacks {}
+unsafe impl Sync for FoxgloveWebTransportCommandCallbacks {}
+
+impl Drop for FoxgloveWebTransportCommandCallbacks {
+    fn drop(&mut self) {
+        if let Some(free) = self.free_context {
+            unsafe { free(self.context) };
+        }
+    }
+}
+
+/// Starts WebTransport with a callback for command datagrams on the exact supplied topics.
+///
+/// The function takes ownership of callbacks.context if free_context is provided, including on
+/// startup failure. Callbacks may run on another thread. The payload and deadline are borrowed
+/// only for the callback. Recheck the deadline immediately before publishing the command.
+///
+/// # Safety
+///
+/// All slices and strings must be valid for the call. Callback context and functions must be
+/// thread-safe and remain valid until free_context is invoked, or until server shutdown if borrowed.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn foxglove_server_start_webtransport_with_commands(
+    server: Option<&FoxgloveWebSocketServer>,
+    host: FoxgloveString,
+    port: u16,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    origin: FoxgloveString,
+    token: FoxgloveString,
+    topics: *const FoxgloveString,
+    topic_count: usize,
+    callbacks: FoxgloveWebTransportCommandCallbacks,
+    bound_port: Option<&mut u16>,
+) -> FoxgloveError {
+    #[cfg(not(feature = "webtransport"))]
+    {
+        let _ = (
+            server,
+            host,
+            port,
+            cert,
+            cert_len,
+            key,
+            key_len,
+            origin,
+            token,
+            topics,
+            topic_count,
+            callbacks,
+            bound_port,
+        );
+        FoxgloveError::ValueError
+    }
+    #[cfg(feature = "webtransport")]
+    {
+        let (Some(bound_port), Some(on_command)) = (bound_port, callbacks.on_command) else {
+            return FoxgloveError::ValueError;
+        };
+        if topics.is_null() || topic_count == 0 || topic_count > 256 {
             return FoxgloveError::ValueError;
         }
-        let strings = (
-            unsafe { host.as_utf8_str() },
-            unsafe { origin.as_utf8_str() },
-            unsafe { token.as_utf8_str() },
-        );
-        let (Ok(host), Ok(origin), Ok(token)) = strings else {
+        let topics = unsafe { std::slice::from_raw_parts(topics, topic_count) };
+        let Ok(topics) = topics
+            .iter()
+            .map(|topic| unsafe { topic.as_utf8_str() }.map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()
+        else {
             return FoxgloveError::Utf8Error;
         };
-        let Ok(ip) = host.parse() else {
-            return FoxgloveError::ValueError;
+        let config = unsafe {
+            webtransport_config(
+                server, host, port, cert, cert_len, key, key_len, origin, token,
+            )
         };
-        let identity = foxglove::websocket::TlsIdentity {
-            cert: unsafe { std::slice::from_raw_parts(cert, cert_len) }.to_vec(),
-            key: unsafe { std::slice::from_raw_parts(key, key_len) }.to_vec(),
-        };
-        match server.start_webtransport(
-            std::net::SocketAddr::new(ip, port),
-            identity,
-            origin.to_owned(),
-            token.to_owned(),
-        ) {
-            Ok(addr) => {
-                *bound_port = addr.port();
-                FoxgloveError::Ok
-            }
-            Err(error) => error.into(),
+        let result = config.and_then(|(server, addr, identity, origin, token)| {
+            let callbacks = Arc::new(callbacks);
+            let command_callbacks = Arc::clone(&callbacks);
+            let commands = foxglove::websocket::WebTransportCommands::new(
+                topics,
+                move |client, channel, payload, deadline| {
+                    // The opaque wrapper is only observed as a pointer by C.
+                    let deadline =
+                        std::ptr::from_ref(deadline).cast::<FoxgloveWebTransportDeadline>();
+                    // Borrow the owner itself so closure capture retains its Drop implementation.
+                    invoke_webtransport_command(
+                        &command_callbacks,
+                        on_command,
+                        client.id().into(),
+                        channel.id.into(),
+                        payload,
+                        deadline,
+                    );
+                },
+            );
+            let commands = if let Some(is_registered) = callbacks.is_registered {
+                commands.with_registration_check(move |client, channel| unsafe {
+                    is_registered(callbacks.context, client.id().into(), channel.id.into())
+                })
+            } else {
+                commands
+            };
+            server
+                .start_webtransport_with_commands(addr, identity, origin, token, commands)
+                .map_err(Into::into)
+        });
+        webtransport_result(result, bound_port)
+    }
+}
+
+#[cfg(feature = "webtransport")]
+fn invoke_webtransport_command(
+    callbacks: &FoxgloveWebTransportCommandCallbacks,
+    on_command: unsafe extern "C" fn(
+        *const c_void,
+        u32,
+        u32,
+        *const u8,
+        usize,
+        *const FoxgloveWebTransportDeadline,
+    ),
+    client_id: u32,
+    channel_id: u32,
+    payload: &[u8],
+    deadline: *const FoxgloveWebTransportDeadline,
+) {
+    unsafe {
+        on_command(
+            callbacks.context,
+            client_id,
+            channel_id,
+            payload.as_ptr(),
+            payload.len(),
+            deadline,
+        )
+    };
+}
+
+#[cfg(feature = "webtransport")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn webtransport_config(
+    server: Option<&FoxgloveWebSocketServer>,
+    host: FoxgloveString,
+    port: u16,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    origin: FoxgloveString,
+    token: FoxgloveString,
+) -> Result<
+    (
+        &foxglove::WebSocketServerHandle,
+        std::net::SocketAddr,
+        foxglove::websocket::TlsIdentity,
+        String,
+        String,
+    ),
+    FoxgloveError,
+> {
+    let server = server
+        .and_then(FoxgloveWebSocketServer::as_ref)
+        .ok_or(FoxgloveError::SinkClosed)?;
+    if cert.is_null() || cert_len == 0 || key.is_null() || key_len == 0 {
+        return Err(FoxgloveError::ValueError);
+    }
+    let (Ok(host), Ok(origin), Ok(token)) = (
+        unsafe { host.as_utf8_str() },
+        unsafe { origin.as_utf8_str() },
+        unsafe { token.as_utf8_str() },
+    ) else {
+        return Err(FoxgloveError::Utf8Error);
+    };
+    let ip = host.parse().map_err(|_| FoxgloveError::ValueError)?;
+    let identity = foxglove::websocket::TlsIdentity {
+        cert: unsafe { std::slice::from_raw_parts(cert, cert_len) }.to_vec(),
+        key: unsafe { std::slice::from_raw_parts(key, key_len) }.to_vec(),
+    };
+    Ok((
+        server,
+        std::net::SocketAddr::new(ip, port),
+        identity,
+        origin.to_owned(),
+        token.to_owned(),
+    ))
+}
+
+#[cfg(feature = "webtransport")]
+fn webtransport_result(
+    result: Result<std::net::SocketAddr, FoxgloveError>,
+    bound_port: &mut u16,
+) -> FoxgloveError {
+    match result {
+        Ok(addr) => {
+            *bound_port = addr.port();
+            FoxgloveError::Ok
         }
+        Err(error) => error,
     }
 }
 

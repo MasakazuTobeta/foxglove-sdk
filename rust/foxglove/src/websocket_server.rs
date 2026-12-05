@@ -307,7 +307,22 @@ impl WebSocketServerHandle {
         origin: String,
         token: String,
     ) -> Result<SocketAddr, FoxgloveError> {
-        self.0.start_webtransport(addr, identity, origin, token)
+        self.0
+            .start_webtransport(addr, identity, origin, token, None)
+    }
+
+    /// Starts a WebTransport listener with opt-in deadline-checked command topics.
+    #[cfg(feature = "webtransport")]
+    pub fn start_webtransport_with_commands(
+        &self,
+        addr: SocketAddr,
+        identity: TlsIdentity,
+        origin: String,
+        token: String,
+        commands: crate::websocket::WebTransportCommands,
+    ) -> Result<SocketAddr, FoxgloveError> {
+        self.0
+            .start_webtransport(addr, identity, origin, token, Some(commands))
     }
 
     /// Returns the local port that the server is listening on.

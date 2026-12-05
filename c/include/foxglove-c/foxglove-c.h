@@ -736,6 +736,13 @@ typedef struct foxglove_system_info_publisher foxglove_system_info_publisher;
 typedef struct foxglove_websocket_server foxglove_websocket_server;
 #endif
 
+#if !defined(__wasm__)
+/**
+ * Borrowed WebTransport command deadline. Valid only during the command callback.
+ */
+typedef struct foxglove_webtransport_deadline foxglove_webtransport_deadline;
+#endif
+
 /**
  * A string with associated length.
  */
@@ -3391,6 +3398,26 @@ typedef struct foxglove_server_options {
    */
   const struct foxglove_parameter_handler *parameter_handler;
 } foxglove_server_options;
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Callbacks owned by the WebTransport command listener.
+ */
+typedef struct foxglove_webtransport_command_callbacks {
+  const void *context;
+  void (*on_command)(const void *context,
+                     uint32_t client_id,
+                     uint32_t client_channel_id,
+                     const uint8_t *payload,
+                     size_t payload_len,
+                     const struct foxglove_webtransport_deadline *deadline);
+  void (*free_context)(const void *context);
+  /**
+   * Optional check after the standard advertise callback completes.
+   */
+  bool (*is_registered)(const void *context, uint32_t client_id, uint32_t client_channel_id);
+} foxglove_webtransport_command_callbacks;
 #endif
 
 #if !defined(__wasm__)
@@ -6993,6 +7020,46 @@ foxglove_error foxglove_server_start_webtransport(const struct foxglove_websocke
                                                   struct foxglove_string origin,
                                                   struct foxglove_string token,
                                                   uint16_t *bound_port);
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Checks whether a borrowed WebTransport command deadline is still in the future.
+ * A null deadline or a build without WebTransport always returns false.
+ *
+ * # Safety
+ *
+ * A non-null deadline must come from the currently executing WebTransport command callback.
+ */
+bool foxglove_webtransport_deadline_is_fresh(const struct foxglove_webtransport_deadline *deadline);
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Starts WebTransport with a callback for command datagrams on the exact supplied topics.
+ *
+ * The function takes ownership of callbacks.context if free_context is provided, including on
+ * startup failure. Callbacks may run on another thread. The payload and deadline are borrowed
+ * only for the callback. Recheck the deadline immediately before publishing the command.
+ *
+ * # Safety
+ *
+ * All slices and strings must be valid for the call. Callback context and functions must be
+ * thread-safe and remain valid until free_context is invoked, or until server shutdown if borrowed.
+ */
+foxglove_error foxglove_server_start_webtransport_with_commands(const struct foxglove_websocket_server *server,
+                                                                struct foxglove_string host,
+                                                                uint16_t port,
+                                                                const uint8_t *cert,
+                                                                size_t cert_len,
+                                                                const uint8_t *key,
+                                                                size_t key_len,
+                                                                struct foxglove_string origin,
+                                                                struct foxglove_string token,
+                                                                const struct foxglove_string *topics,
+                                                                size_t topic_count,
+                                                                struct foxglove_webtransport_command_callbacks callbacks,
+                                                                uint16_t *bound_port);
 #endif
 
 #if !defined(__wasm__)

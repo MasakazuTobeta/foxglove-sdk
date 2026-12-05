@@ -167,6 +167,8 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
   declareParameters(this);
 
   const bool useWebTransport = this->get_parameter(PARAM_WEBTRANSPORT).as_bool();
+  const auto webTransportCommandTopics =
+    this->get_parameter(PARAM_WEBTRANSPORT_COMMAND_TOPICS).as_string_array();
 #ifndef FOXGLOVE_WEBTRANSPORT
   if (useWebTransport) {
     throw std::invalid_argument("WebTransport is disabled in this build");
@@ -217,6 +219,12 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
 
   foxglove::WebSocketServerOptions sdkServerOptions;
   _capabilities = processCapabilities(capabilities);
+  if (!webTransportCommandTopics.empty() &&
+      (!useWebTransport ||
+       !hasCapability(_capabilities, foxglove::WebSocketServerCapabilities::ClientPublish))) {
+    throw std::invalid_argument(
+      "webtransport_command_topics requires webtransport and the clientPublish capability");
+  }
   sdkServerOptions.host = address;
   sdkServerOptions.port = port;
   sdkServerOptions.supported_encodings = {"cdr", "json"};
@@ -259,8 +267,10 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
       std::bind(&FoxgloveBridge::clientAdvertise, this, _1, _2);
     sdkServerOptions.callbacks.onClientUnadvertise =
       std::bind(&FoxgloveBridge::clientUnadvertise, this, _1, _2);
-    sdkServerOptions.callbacks.onMessageData =
-      std::bind(&FoxgloveBridge::clientMessage, this, _1, _2, _3, _4);
+    sdkServerOptions.callbacks.onMessageData = [this](ClientId clientId, ChannelId channelId,
+                                                      const std::byte* data, size_t size) {
+      this->clientMessage(clientId, channelId, data, size);
+    };
   }
 
   if (hasCapability(_capabilities, foxglove::WebSocketServerCapabilities::Assets)) {
@@ -508,7 +518,20 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
     }
     token.resize(lastTokenByte + 1);
     webTransportOptions.token = std::move(token);
-    const auto result = _server->startWebTransport(webTransportOptions);
+    const auto result = webTransportCommandTopics.empty()
+                          ? _server->startWebTransport(webTransportOptions)
+                          : _server->startWebTransportWithCommands(
+                              webTransportOptions, webTransportCommandTopics,
+                              [this](ClientId clientId, ChannelId channelId, const std::byte* data,
+                                     size_t size, const foxglove::WebTransportDeadline& deadline) {
+                                clientMessage(clientId, channelId, data, size, [this, &deadline] {
+                                  return !_shuttingDown && deadline.isFresh();
+                                });
+                              },
+                              [this](ClientId clientId, ChannelId channelId) {
+                                std::lock_guard<std::mutex> lock(_clientAdvertisementsMutex);
+                                return _clientAdvertisedTopics.count({channelId, clientId}) != 0;
+                              });
     if (!result.has_value()) {
       throw std::runtime_error(std::string("Failed to start WebTransport listener: ") +
                                foxglove::strerror(result.error()));
@@ -1247,15 +1270,19 @@ ClientAdvertisement FoxgloveBridge::createClientPublisher(const std::string& top
 }
 
 void FoxgloveBridge::publishClientData(const ClientAdvertisement& ad, const std::byte* data,
-                                       size_t dataLen) {
-  auto publishMessage = [&ad, this](const void* msgData, size_t size) {
+                                       size_t dataLen, const std::function<bool()>& isFresh) {
+  auto publishMessage = [&ad, &isFresh, this](const void* msgData, size_t size) {
     // Copy the message payload into a SerializedMessage object
     rclcpp::SerializedMessage serializedMessage{size};
     auto& rclSerializedMsg = serializedMessage.get_rcl_serialized_message();
     std::memcpy(rclSerializedMsg.buffer, msgData, size);
     rclSerializedMsg.buffer_length = size;
-    // Publish the message
-    if (_disableLoanMessage || !ad.publisher->can_loan_messages()) {
+    // Datagrams recheck freshness after serialization and immediately before ROS publication.
+    if (isFresh) {
+      if (isFresh()) {
+        ad.publisher->publish(serializedMessage);
+      }
+    } else if (_disableLoanMessage || !ad.publisher->can_loan_messages()) {
       ad.publisher->publish(serializedMessage);
     } else {
       ad.publisher->publish_as_loaned_msg(serializedMessage);
@@ -1349,7 +1376,8 @@ void FoxgloveBridge::clientUnadvertise(ClientId clientId, ChannelId clientChanne
 }
 
 void FoxgloveBridge::clientMessage(ClientId clientId, ChannelId clientChannelId,
-                                   const std::byte* data, size_t dataLen) {
+                                   const std::byte* data, size_t dataLen,
+                                   const std::function<bool()>& isFresh) {
   ClientAdvertisement ad;
   {
     const ChannelAndClientId key = {clientChannelId, clientId};
@@ -1370,7 +1398,7 @@ void FoxgloveBridge::clientMessage(ClientId clientId, ChannelId clientChannelId,
   }
 
   try {
-    publishClientData(ad, data, dataLen);
+    publishClientData(ad, data, dataLen, isFresh);
   } catch (const std::exception& ex) {
     throw ClientChannelError("Dropping client message on client channel " +
                              std::to_string(clientChannelId) + " from client ID " +
