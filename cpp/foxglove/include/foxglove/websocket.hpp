@@ -17,11 +17,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 // The C API declares this as an unscoped enum, so it cannot be an enum class here.
 // NOLINTNEXTLINE(cppcoreguidelines-use-enum-class)
 enum foxglove_error : uint8_t;
 struct foxglove_websocket_server;
+struct foxglove_command_deadline;
 struct foxglove_connection_graph;
 struct foxglove_client;
 
@@ -333,6 +335,36 @@ struct WebSocketServerOptions {
   // New fields are appended last so that adding them preserves the layout of pre-existing fields.
 };
 
+/// A borrowed command deadline. Use it only during the command callback.
+class CommandDeadline final {
+public:
+  CommandDeadline(const CommandDeadline&) = delete;
+  CommandDeadline& operator=(const CommandDeadline&) = delete;
+
+  [[nodiscard]] bool isFresh() const;
+
+private:
+  friend class WebSocketServer;
+  explicit CommandDeadline(const foxglove_command_deadline* deadline)
+      : deadline_(deadline) {}
+
+  const foxglove_command_deadline* deadline_;
+};
+
+using FreshCommandHandler = std::function<void(
+  uint32_t client_id, uint32_t client_channel_id, const std::byte* data, size_t size,
+  const CommandDeadline& deadline
+)>;
+using CommandFreshnessRegistrationCheck =
+  std::function<bool(uint32_t client_id, uint32_t client_channel_id)>;
+
+/// Exact topics and synchronous callbacks for optional WSS command freshness checks.
+struct CommandFreshnessOptions {
+  std::vector<std::string> topics;
+  FreshCommandHandler handler;
+  CommandFreshnessRegistrationCheck isRegistered;
+};
+
 /// @brief A WebSocket server for visualization in Foxglove.
 ///
 /// After your server is started, you can open the Foxglove app to visualize your data. See
@@ -346,6 +378,11 @@ class WebSocketServer final {
 public:
   /// @brief Create a new WebSocket server with the given options.
   static FoxgloveResult<WebSocketServer> create(WebSocketServerOptions&& options);
+
+  /// Configure freshness-checked command topics before starting the TLS listener.
+  static FoxgloveResult<WebSocketServer> create(
+    WebSocketServerOptions&& options, CommandFreshnessOptions commandFreshness
+  );
 
   /// Get the port on which the server is listening.
   [[nodiscard]] uint16_t port() const;

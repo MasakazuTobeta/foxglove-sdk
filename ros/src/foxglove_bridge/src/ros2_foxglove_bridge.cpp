@@ -172,6 +172,13 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
   _minQosDepth = saturatingToSizeT(this->get_parameter(PARAM_MIN_QOS_DEPTH).as_int());
   _maxQosDepth = saturatingToSizeT(this->get_parameter(PARAM_MAX_QOS_DEPTH).as_int());
   const bool useTls = this->get_parameter(PARAM_USETLS).as_bool();
+  const auto freshnessTopics =
+    this->get_parameter(PARAM_COMMAND_FRESHNESS_TOPICS).as_string_array();
+#ifndef FOXGLOVE_BRIDGE_COMMAND_FRESHNESS
+  if (!freshnessTopics.empty()) {
+    throw std::invalid_argument("command_freshness_topics requires a build with command freshness");
+  }
+#endif
   const std::string certfile = this->get_parameter(PARAM_CERTFILE).as_string();
   const std::string keyfile = this->get_parameter(PARAM_KEYFILE).as_string();
   const auto bestEffortQosTopicWhiteList =
@@ -210,6 +217,13 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
 
   foxglove::WebSocketServerOptions sdkServerOptions;
   _capabilities = processCapabilities(capabilities);
+  if (!freshnessTopics.empty() &&
+      (!useTls || !hasCapability(_capabilities, foxglove::WebSocketServerCapabilities::ClientPublish))) {
+    throw std::invalid_argument("command_freshness_topics requires TLS and clientPublish");
+  }
+  for (const auto& topic : freshnessTopics) {
+    _freshnessProtectedTopics.insert(get_node_topics_interface()->resolve_topic_name(topic));
+  }
   sdkServerOptions.host = address;
   sdkServerOptions.port = port;
   sdkServerOptions.supported_encodings = {"cdr", "json"};
@@ -253,7 +267,9 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
     sdkServerOptions.callbacks.onClientUnadvertise =
       std::bind(&FoxgloveBridge::clientUnadvertise, this, _1, _2);
     sdkServerOptions.callbacks.onMessageData =
-      std::bind(&FoxgloveBridge::clientMessage, this, _1, _2, _3, _4);
+      [this](ClientId clientId, ChannelId channelId, const std::byte* data, size_t size) {
+        clientMessage(clientId, channelId, data, size);
+      };
   }
 
   if (hasCapability(_capabilities, foxglove::WebSocketServerCapabilities::Assets)) {
@@ -279,7 +295,34 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
       std::bind(&FoxgloveBridge::onClientDisconnect, this);
   }
 
+  _subscriptionCallbackGroup = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+  _clientPublishCallbackGroup =
+    this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  _servicesCallbackGroup = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+
+#ifdef FOXGLOVE_BRIDGE_COMMAND_FRESHNESS
+  auto maybeSdkServer = [&] {
+    if (freshnessTopics.empty()) {
+      return foxglove::WebSocketServer::create(std::move(sdkServerOptions));
+    }
+    return foxglove::WebSocketServer::create(
+      std::move(sdkServerOptions),
+      foxglove::CommandFreshnessOptions{
+        freshnessTopics,
+        [this](ClientId clientId, ChannelId channelId, const std::byte* data, size_t size,
+               const foxglove::CommandDeadline& deadline) {
+          clientMessage(clientId, channelId, data, size,
+                        [this, &deadline] { return !_shuttingDown && deadline.isFresh(); });
+        },
+        [this](ClientId clientId, ChannelId channelId) {
+          std::lock_guard<std::mutex> lock(_clientAdvertisementsMutex);
+          return _clientAdvertisedTopics.count({channelId, clientId}) != 0;
+        },
+      });
+  }();
+#else
   auto maybeSdkServer = foxglove::WebSocketServer::create(std::move(sdkServerOptions));
+#endif
 
   if (!maybeSdkServer.has_value()) {
     throw std::runtime_error(std::string("Couldn't initialize websocket server: ") +
@@ -316,11 +359,6 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
     _clientCountPublisher->publish(
       init_msg);  // Initialize transient local topic to current connection count
   }
-
-  _subscriptionCallbackGroup = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
-  _clientPublishCallbackGroup =
-    this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-  _servicesCallbackGroup = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
 
   if (_useSimTime) {
     _clockSubscription = this->create_subscription<rosgraph_msgs::msg::Clock>(
@@ -1199,15 +1237,24 @@ ClientAdvertisement FoxgloveBridge::createClientPublisher(const std::string& top
 }
 
 void FoxgloveBridge::publishClientData(const ClientAdvertisement& ad, const std::byte* data,
-                                       size_t dataLen) {
-  auto publishMessage = [&ad, this](const void* msgData, size_t size) {
+                                       size_t dataLen, const std::function<bool()>& isFresh) {
+  // Apply protection to the actual publisher topic, including ROS remapping and relative names.
+  if (!isFresh && !_freshnessProtectedTopics.empty() &&
+      _freshnessProtectedTopics.count(ad.publisher->get_topic_name()) != 0) {
+    return;
+  }
+  auto publishMessage = [&ad, &isFresh, this](const void* msgData, size_t size) {
     // Copy the message payload into a SerializedMessage object
     rclcpp::SerializedMessage serializedMessage{size};
     auto& rclSerializedMsg = serializedMessage.get_rcl_serialized_message();
     std::memcpy(rclSerializedMsg.buffer, msgData, size);
     rclSerializedMsg.buffer_length = size;
-    // Publish the message
-    if (_disableLoanMessage || !ad.publisher->can_loan_messages()) {
+    // Check the deadline after serialization and immediately before publishing a command.
+    if (isFresh) {
+      if (isFresh()) {
+        ad.publisher->publish(serializedMessage);
+      }
+    } else if (_disableLoanMessage || !ad.publisher->can_loan_messages()) {
       ad.publisher->publish(serializedMessage);
     } else {
       ad.publisher->publish_as_loaned_msg(serializedMessage);
@@ -1301,7 +1348,8 @@ void FoxgloveBridge::clientUnadvertise(ClientId clientId, ChannelId clientChanne
 }
 
 void FoxgloveBridge::clientMessage(ClientId clientId, ChannelId clientChannelId,
-                                   const std::byte* data, size_t dataLen) {
+                                   const std::byte* data, size_t dataLen,
+                                   const std::function<bool()>& isFresh) {
   ClientAdvertisement ad;
   {
     const ChannelAndClientId key = {clientChannelId, clientId};
@@ -1322,7 +1370,7 @@ void FoxgloveBridge::clientMessage(ClientId clientId, ChannelId clientChannelId,
   }
 
   try {
-    publishClientData(ad, data, dataLen);
+    publishClientData(ad, data, dataLen, isFresh);
   } catch (const std::exception& ex) {
     throw ClientChannelError("Dropping client message on client channel " +
                              std::to_string(clientChannelId) + " from client ID " +

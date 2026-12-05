@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -139,6 +140,7 @@ private:
   std::vector<std::regex> _topicWhitelistPatterns;
   std::vector<std::regex> _serviceWhitelistPatterns;
   std::vector<std::regex> _clientTopicWhitelistPatterns;
+  std::unordered_set<std::string> _freshnessProtectedTopics;
   std::vector<std::regex> _assetUriAllowlistPatterns;
   std::vector<std::regex> _bestEffortQosTopicWhiteListPatterns;
 #ifdef FOXGLOVE_REMOTE_ACCESS
@@ -180,7 +182,7 @@ private:
   void clientUnadvertise(ClientId clientId, ChannelId clientChannelId);
 
   void clientMessage(ClientId clientId, ChannelId clientChannelId, const std::byte* data,
-                     size_t dataLen);
+                     size_t dataLen, const std::function<bool()>& isFresh = {});
 
   // Each parameter op carries enough state to be handled by the worker thread.
   // Get and Set ops own their responders; Subscribe/Unsubscribe carry just the
@@ -269,7 +271,8 @@ private:
                                             const std::string& topicType,
                                             const std::string& encoding,
                                             const std::byte* schemaData, size_t schemaLen);
-  void publishClientData(const ClientAdvertisement& ad, const std::byte* data, size_t dataLen);
+  void publishClientData(const ClientAdvertisement& ad, const std::byte* data, size_t dataLen,
+                         const std::function<bool()>& isFresh = {});
 
   void handleServiceRequest(const foxglove::ServiceRequest& request,
                             foxglove::ServiceResponder&& responder);

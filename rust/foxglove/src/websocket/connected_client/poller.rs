@@ -43,12 +43,13 @@ impl Poller {
         let addr = client.addr();
         let (mut ws_tx, mut ws_rx) = self.websocket.split();
 
+        let mut freshness = Default::default();
         // Handle messages received from the WebSocket.
         let ws_rx_loop = async {
             while let Some(msg) = ws_rx.next().await {
                 match msg {
                     Ok(Message::Close(_)) => break,
-                    Ok(msg) => client.handle_message(msg),
+                    Ok(msg) => client.handle_message(msg, &mut freshness),
                     Err(err) => tracing::error!("Error receiving from client {addr}: {err}"),
                 }
             }

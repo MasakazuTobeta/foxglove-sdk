@@ -297,6 +297,28 @@ TEST_CASE("Start and stop server") {
   REQUIRE(server.stop() == foxglove::FoxgloveError::Ok);
 }
 
+TEST_CASE("Command freshness requires TLS and releases rejected callbacks") {
+  const auto state = std::make_shared<int>(0);
+  const auto result = foxglove::WebSocketServer::create(
+    {},
+    foxglove::CommandFreshnessOptions{
+      {"/bench/command"},
+      [state](uint32_t, uint32_t, const std::byte*, size_t, const foxglove::CommandDeadline&) {
+        ++*state;
+      },
+      [state](uint32_t, uint32_t) {
+        ++*state;
+        return true;
+      },
+    }
+  );
+  REQUIRE_FALSE(result.has_value());
+  REQUIRE(result.error() == foxglove::FoxgloveError::ValueError);
+  REQUIRE(state.use_count() == 1);
+  REQUIRE(*state == 0);
+  REQUIRE_FALSE(foxglove_command_deadline_is_fresh(nullptr));
+}
+
 TEST_CASE("name is not valid utf-8") {
   foxglove::WebSocketServerOptions options;
   options.name = "\x80\x80\x80\x80";

@@ -54,6 +54,14 @@ void declareParameters(rclcpp::Node* node) {
   useTlsDescription.read_only = true;
   node->declare_parameter(PARAM_USETLS, false, useTlsDescription);
 
+  auto freshnessTopicsDescription = rcl_interfaces::msg::ParameterDescriptor{};
+  freshnessTopicsDescription.name = PARAM_COMMAND_FRESHNESS_TOPICS;
+  freshnessTopicsDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING_ARRAY;
+  freshnessTopicsDescription.description = "Exact ROS topics that require WSS command freshness";
+  freshnessTopicsDescription.read_only = true;
+  node->declare_parameter(PARAM_COMMAND_FRESHNESS_TOPICS, std::vector<std::string>{},
+                          freshnessTopicsDescription);
+
   auto certfileDescription = rcl_interfaces::msg::ParameterDescriptor{};
   certfileDescription.name = PARAM_CERTFILE;
   certfileDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;

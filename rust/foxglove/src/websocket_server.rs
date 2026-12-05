@@ -113,6 +113,15 @@ impl WebSocketServer {
         self
     }
 
+    /// Requires deadline-checked command frames for the configured topics.
+    ///
+    /// The server must have a TLS identity and the client-publish capability.
+    #[cfg(feature = "websocket-tls")]
+    pub fn command_freshness(mut self, policy: crate::websocket::CommandFreshnessPolicy) -> Self {
+        self.options.command_freshness = Some(policy);
+        self
+    }
+
     /// Sets the server capabilities to advertise to the client.
     ///
     /// By default, the server does not advertise any capabilities.

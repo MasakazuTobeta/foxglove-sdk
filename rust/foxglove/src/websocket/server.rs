@@ -49,6 +49,8 @@ pub(crate) struct ServerOptions {
     pub fetch_asset_handler: Option<Arc<dyn AssetHandler>>,
     pub parameter_handler: Option<Arc<dyn ParameterHandler>>,
     pub tls_identity: Option<TlsIdentity>,
+    #[cfg(feature = "websocket-tls")]
+    pub command_freshness: Option<super::CommandFreshnessPolicy>,
     pub channel_filter: Option<Arc<dyn SinkChannelFilter>>,
     pub server_info: Option<HashMap<String, String>>,
     pub playback_time_range: Option<(u64, u64)>,
@@ -144,6 +146,20 @@ pub(crate) fn create_server(
         }
     }
 
+    #[cfg(feature = "websocket-tls")]
+    if opts.command_freshness.as_ref().is_some_and(|policy| {
+        opts.tls_identity.is_none()
+            || policy.is_empty()
+            || !opts
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.contains(&Capability::ClientPublish))
+    }) {
+        return Err(FoxgloveError::ConfigurationError(
+            "Command freshness requires TLS, clientPublish and a topic allowlist".into(),
+        ));
+    }
+
     // TLS configuration is fallible, so build it prior to allocating the Arc with the weak ref
     let stream_config = StreamConfiguration::new(opts.tls_identity.as_ref())?;
 
@@ -192,6 +208,8 @@ pub(crate) struct Server {
     tasks: parking_lot::Mutex<Option<JoinSet<()>>>,
     /// Configuration to support TLS streams when enabled.
     stream_config: StreamConfiguration,
+    #[cfg(feature = "websocket-tls")]
+    pub(super) command_freshness: Option<Arc<super::CommandFreshnessPolicy>>,
     /// Information about the server, which is shared with clients.
     /// Keys prefixed with "fg-" are reserved for internal use.
     server_info: HashMap<String, String>,
@@ -277,6 +295,8 @@ impl Server {
             parameter_handler: opts.parameter_handler,
             tasks: parking_lot::Mutex::default(),
             stream_config,
+            #[cfg(feature = "websocket-tls")]
+            command_freshness: opts.command_freshness.map(Arc::new),
             server_info: opts.server_info.unwrap_or_default(),
             playback_time_range: opts.playback_time_range,
         }

@@ -661,6 +661,13 @@ typedef struct foxglove_channel_descriptor foxglove_channel_descriptor;
 #endif
 
 #if !defined(__wasm__)
+/**
+ * Borrowed freshness-checked command deadline. Valid only during the command callback.
+ */
+typedef struct foxglove_command_deadline foxglove_command_deadline;
+#endif
+
+#if !defined(__wasm__)
 typedef struct foxglove_connection_graph foxglove_connection_graph;
 #endif
 
@@ -3391,6 +3398,26 @@ typedef struct foxglove_server_options {
    */
   const struct foxglove_parameter_handler *parameter_handler;
 } foxglove_server_options;
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Callbacks owned by the freshness-checked command listener.
+ */
+typedef struct foxglove_command_callbacks {
+  const void *context;
+  void (*on_command)(const void *context,
+                     uint32_t client_id,
+                     uint32_t client_channel_id,
+                     const uint8_t *payload,
+                     size_t payload_len,
+                     const struct foxglove_command_deadline *deadline);
+  void (*free_context)(const void *context);
+  /**
+   * Optional check after the standard advertise callback completes.
+   */
+  bool (*is_registered)(const void *context, uint32_t client_id, uint32_t client_channel_id);
+} foxglove_command_callbacks;
 #endif
 
 #if !defined(__wasm__)
@@ -6903,6 +6930,41 @@ void foxglove_set_parameters_responder_drop(struct foxglove_set_parameters_respo
  */
 foxglove_error foxglove_server_start(const struct foxglove_server_options *FOXGLOVE_NONNULL options,
                                      struct foxglove_websocket_server **server);
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Checks whether a borrowed freshness-checked command deadline is still in the future.
+ * A null deadline returns false.
+ *
+ * # Safety
+ *
+ * A non-null deadline must come from the currently executing freshness-checked command callback.
+ */
+bool foxglove_command_deadline_is_fresh(const struct foxglove_command_deadline *deadline);
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Starts a TLS WebSocket server with freshness checks for the exact supplied topics.
+ *
+ * The function takes ownership of callbacks.context when free_context is supplied, including on
+ * failure. Payloads and deadlines are borrowed for the callback only. Check the deadline
+ * immediately before applying a command.
+ *
+ * # Safety
+ *
+ * The options and pointers must satisfy the same requirements as foxglove_server_start. The
+ * server output must be writable and non-null.
+ * Topics must be readable for topic_count entries and their string lengths. Callback context and
+ * functions must be thread-safe and valid until free_context is called, or server shutdown if
+ * borrowed.
+ */
+foxglove_error foxglove_server_start_with_command_freshness(const struct foxglove_server_options *FOXGLOVE_NONNULL options,
+                                                            const struct foxglove_string *topics,
+                                                            size_t topic_count,
+                                                            struct foxglove_command_callbacks callbacks,
+                                                            struct foxglove_websocket_server **server);
 #endif
 
 #if !defined(__wasm__)

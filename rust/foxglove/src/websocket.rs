@@ -5,6 +5,8 @@ mod capability;
 mod channel_view;
 mod client;
 mod client_channel;
+#[cfg(feature = "websocket-tls")]
+mod command_freshness;
 mod connected_client;
 mod cow_vec;
 pub(crate) mod handshake;
@@ -28,6 +30,8 @@ pub use capability::Capability;
 pub use channel_view::ChannelView;
 pub use client::Client;
 pub use client_channel::{ClientChannel, ClientChannelId};
+#[cfg(feature = "websocket-tls")]
+pub use command_freshness::{CommandDeadline, CommandFreshnessPolicy};
 pub use server::ShutdownHandle;
 pub(crate) use server::{Server, ServerOptions, create_server};
 pub use server_listener::ServerListener;

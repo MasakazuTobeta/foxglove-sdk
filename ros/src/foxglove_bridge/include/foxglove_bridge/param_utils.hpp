@@ -13,6 +13,7 @@ constexpr char PARAM_DEBUG[] = "debug";
 constexpr char PARAM_ADDRESS[] = "address";
 constexpr char PARAM_SEND_BUFFER_LIMIT[] = "send_buffer_limit";
 constexpr char PARAM_USETLS[] = "tls";
+constexpr char PARAM_COMMAND_FRESHNESS_TOPICS[] = "command_freshness_topics";
 constexpr char PARAM_CERTFILE[] = "certfile";
 constexpr char PARAM_KEYFILE[] = "keyfile";
 constexpr char PARAM_MIN_QOS_DEPTH[] = "min_qos_depth";

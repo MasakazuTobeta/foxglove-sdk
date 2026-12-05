@@ -402,13 +402,138 @@ pub unsafe extern "C" fn foxglove_server_start(
     server: *mut *mut FoxgloveWebSocketServer,
 ) -> FoxgloveError {
     unsafe {
-        let result = do_foxglove_server_start(options);
+        let result = do_foxglove_server_start(options, None);
         result_to_c(result, server)
     }
 }
 
+/// Borrowed freshness-checked command deadline. Valid only during the command callback.
+pub struct FoxgloveCommandDeadline {
+    _private: (),
+}
+
+/// Checks whether a borrowed freshness-checked command deadline is still in the future.
+/// A null deadline returns false.
+///
+/// # Safety
+///
+/// A non-null deadline must come from the currently executing freshness-checked command callback.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn foxglove_command_deadline_is_fresh(
+    deadline: *const FoxgloveCommandDeadline,
+) -> bool {
+    let deadline = deadline.cast::<foxglove::websocket::CommandDeadline>();
+    unsafe { deadline.as_ref() }.is_some_and(|deadline| deadline.is_fresh())
+}
+
+/// Callbacks owned by the freshness-checked command listener.
+#[repr(C)]
+pub struct FoxgloveCommandCallbacks {
+    pub context: *const c_void,
+    pub on_command: Option<
+        unsafe extern "C" fn(
+            context: *const c_void,
+            client_id: u32,
+            client_channel_id: u32,
+            payload: *const u8,
+            payload_len: usize,
+            deadline: *const FoxgloveCommandDeadline,
+        ),
+    >,
+    pub free_context: Option<unsafe extern "C" fn(context: *const c_void)>,
+    /// Optional check after the standard advertise callback completes.
+    pub is_registered: Option<
+        unsafe extern "C" fn(
+            context: *const c_void,
+            client_id: u32,
+            client_channel_id: u32,
+        ) -> bool,
+    >,
+}
+
+// Safety: The caller promises the context and callbacks are thread-safe.
+unsafe impl Send for FoxgloveCommandCallbacks {}
+unsafe impl Sync for FoxgloveCommandCallbacks {}
+
+impl Drop for FoxgloveCommandCallbacks {
+    fn drop(&mut self) {
+        if let Some(free) = self.free_context {
+            unsafe { free(self.context) };
+        }
+    }
+}
+
+/// Starts a TLS WebSocket server with freshness checks for the exact supplied topics.
+///
+/// The function takes ownership of callbacks.context when free_context is supplied, including on
+/// failure. Payloads and deadlines are borrowed for the callback only. Check the deadline
+/// immediately before applying a command.
+///
+/// # Safety
+///
+/// The options and pointers must satisfy the same requirements as foxglove_server_start. The
+/// server output must be writable and non-null.
+/// Topics must be readable for topic_count entries and their string lengths. Callback context and
+/// functions must be thread-safe and valid until free_context is called, or server shutdown if
+/// borrowed.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn foxglove_server_start_with_command_freshness(
+    options: &FoxgloveServerOptions,
+    topics: *const FoxgloveString,
+    topic_count: usize,
+    callbacks: FoxgloveCommandCallbacks,
+    server: *mut *mut FoxgloveWebSocketServer,
+) -> FoxgloveError {
+    if server.is_null()
+        || options.tls_cert.is_null()
+        || options.tls_key.is_null()
+        || topics.is_null()
+        || topic_count == 0
+        || topic_count > 256
+    {
+        return FoxgloveError::ValueError;
+    }
+    let Some(on_command) = callbacks.on_command else {
+        return FoxgloveError::ValueError;
+    };
+    let topics = unsafe { std::slice::from_raw_parts(topics, topic_count) };
+    let Ok(topics) = topics
+        .iter()
+        .map(|topic| unsafe { topic.as_utf8_str() }.map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return FoxgloveError::Utf8Error;
+    };
+    let callbacks = Arc::new(callbacks);
+    let command_callbacks = Arc::clone(&callbacks);
+    let policy = foxglove::websocket::CommandFreshnessPolicy::new(
+        topics,
+        move |client, channel, payload, deadline| unsafe {
+            on_command(
+                command_callbacks.context,
+                client.id().into(),
+                channel.id.into(),
+                payload.as_ptr(),
+                payload.len(),
+                std::ptr::from_ref(deadline).cast::<FoxgloveCommandDeadline>(),
+            )
+        },
+    );
+    let policy = if let Some(is_registered) = callbacks.is_registered {
+        policy.with_registration_check(move |client, channel| unsafe {
+            is_registered(callbacks.context, client.id().into(), channel.id.into())
+        })
+    } else {
+        policy
+    };
+    unsafe { result_to_c(do_foxglove_server_start(options, Some(policy)), server) }
+}
+
 unsafe fn do_foxglove_server_start(
     options: &FoxgloveServerOptions,
+    command_freshness: Option<foxglove::websocket::CommandFreshnessPolicy>,
 ) -> Result<*mut FoxgloveWebSocketServer, foxglove::FoxgloveError> {
     let name = unsafe { options.name.as_utf8_str() }
         .map_err(|e| foxglove::FoxgloveError::Utf8Error(format!("name is invalid: {e}")))?;
@@ -526,6 +651,9 @@ unsafe fn do_foxglove_server_start(
         server = server.message_backlog_size(options.message_backlog_size);
     }
 
+    if let Some(policy) = command_freshness {
+        server = server.command_freshness(policy);
+    }
     let server = server.start_blocking()?;
     Ok(Box::into_raw(Box::new(FoxgloveWebSocketServer(Some(
         server,

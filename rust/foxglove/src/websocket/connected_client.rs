@@ -39,6 +39,14 @@ mod send_lossy;
 
 use poller::Poller;
 
+#[cfg(feature = "websocket-tls")]
+use super::command_freshness::{CommandSession, FreshnessControl};
+#[derive(Default)]
+struct FreshnessState {
+    #[cfg(feature = "websocket-tls")]
+    session: Option<CommandSession>,
+}
+
 const MAX_SEND_RETRIES: usize = 10;
 const ADVERTISE_CHANNEL_BATCH_SIZE: usize = 100;
 const DEFAULT_SERVICE_CALLS_PER_CLIENT: usize = 32;
@@ -246,7 +254,16 @@ impl ConnectedClient {
     /// Handle a text or binary message sent from the client.
     ///
     /// Standard protocol messages (such as Close) should be handled upstream.
-    fn handle_message(&self, message: Message) {
+    fn handle_message(&self, message: Message, freshness: &mut FreshnessState) {
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        #[cfg(feature = "websocket-tls")]
+        if let Some(policy) = &server.command_freshness
+            && self.handle_freshness(&message, policy, &mut freshness.session)
+        {
+            return;
+        }
         let msg = match ClientMessage::try_from(&message) {
             Ok(m) => m,
             Err(ParseError::EmptyBinaryMessage) => {
@@ -265,15 +282,19 @@ impl ConnectedClient {
             }
         };
 
-        let Some(server) = self.server.upgrade() else {
-            return;
-        };
-
         match msg {
             ClientMessage::Subscribe(msg) => self.on_subscribe(server, msg),
             ClientMessage::Unsubscribe(msg) => self.on_unsubscribe(msg),
-            ClientMessage::Advertise(msg) => self.on_advertise(server, msg),
-            ClientMessage::Unadvertise(msg) => self.on_unadvertise(server, msg),
+            ClientMessage::Advertise(msg) => self.on_advertise(server, msg, freshness),
+            ClientMessage::Unadvertise(msg) => {
+                #[cfg(feature = "websocket-tls")]
+                if let Some(session) = freshness.session.as_mut() {
+                    for &id in &msg.channel_ids {
+                        session.retire(ClientChannelId::new(id));
+                    }
+                }
+                self.on_unadvertise(server, msg);
+            }
             ClientMessage::MessageData(msg) => self.on_message_data(server, msg),
             ClientMessage::GetParameters(msg) => {
                 self.on_get_parameters(server, msg.parameter_names, msg.id)
@@ -370,6 +391,15 @@ impl ConnectedClient {
             };
             channel.clone()
         };
+        #[cfg(feature = "websocket-tls")]
+        if server
+            .command_freshness
+            .as_ref()
+            .is_some_and(|policy| policy.protects(&client_channel.topic))
+        {
+            self.send_error("This topic requires a deadline-checked command frame".to_string());
+            return;
+        }
         // Call the handler after releasing the advertised_channels lock
         if let Some(handler) = server.listener() {
             handler.on_message_data(Client::new(self), &client_channel, &payload);
@@ -409,7 +439,12 @@ impl ConnectedClient {
         }
     }
 
-    fn on_advertise(&self, server: Arc<Server>, message: ws_protocol::client::Advertise) {
+    fn on_advertise(
+        &self,
+        server: Arc<Server>,
+        message: ws_protocol::client::Advertise,
+        _freshness: &mut FreshnessState,
+    ) {
         if !server.has_capability(Capability::ClientPublish) {
             self.send_error("Server does not support clientPublish capability".to_string());
             return;
@@ -425,7 +460,18 @@ impl ConnectedClient {
             })
             .collect();
 
+        #[cfg(feature = "websocket-tls")]
+        let mut accepted = Vec::new();
         for channel in channels {
+            #[cfg(feature = "websocket-tls")]
+            if _freshness
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_reserved(channel.id))
+            {
+                self.send_warning("A deadline command channel ID cannot be reused".to_string());
+                continue;
+            }
             // Using a limited scope here to avoid holding the lock on advertised_channels while calling on_client_advertise
             let client_channel = {
                 match self.advertised_channels.lock().entry(channel.id) {
@@ -448,6 +494,62 @@ impl ConnectedClient {
             if let Some(handler) = server.listener() {
                 handler.on_client_advertise(Client::new(self), &client_channel);
             }
+            #[cfg(feature = "websocket-tls")]
+            if let Some(session) = _freshness.session.as_mut()
+                && session.can_register(&client_channel)
+                && session.register(Client::new(self), &client_channel)
+            {
+                accepted.push(u32::from(client_channel.id));
+            }
+        }
+        #[cfg(feature = "websocket-tls")]
+        if _freshness.session.is_some() {
+            self.send_control_msg(Message::text(
+                serde_json::json!({"op":"command_advertised","channelIds":accepted}).to_string(),
+            ));
+        }
+    }
+
+    #[cfg(feature = "websocket-tls")]
+    fn handle_freshness(
+        &self,
+        message: &Message,
+        policy: &Arc<super::CommandFreshnessPolicy>,
+        freshness: &mut Option<CommandSession>,
+    ) -> bool {
+        match message {
+            Message::Text(text) if text.len() <= 512 => match serde_json::from_str(text) {
+                Ok(FreshnessControl::CommandFreshness) => {
+                    if freshness.is_none() {
+                        *freshness = CommandSession::new(Arc::clone(policy));
+                    }
+                    if let Some(session) = freshness {
+                        self.send_control_msg(Message::text(session.ready().to_string()));
+                    }
+                    true
+                }
+                Ok(FreshnessControl::Clock { id }) => {
+                    if let Some(reply) = freshness.as_ref().and_then(|session| session.clock(id)) {
+                        self.send_control_msg(Message::text(reply.to_string()));
+                    }
+                    true
+                }
+                Err(_) => false,
+            },
+            Message::Binary(packet) if CommandSession::is_command(packet) => {
+                if let Some(session) = freshness
+                    && let Some((message, deadline)) =
+                        session.command(packet, std::time::Instant::now())
+                {
+                    let id = ClientChannelId::new(message.channel_id);
+                    let channel = self.advertised_channels.lock().get(&id).cloned();
+                    if let Some(channel) = channel {
+                        session.deliver(Client::new(self), &channel, &message.data, &deadline);
+                    }
+                }
+                true
+            }
+            _ => false,
         }
     }
 

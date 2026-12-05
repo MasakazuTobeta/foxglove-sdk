@@ -204,8 +204,23 @@ bool wireServerCallbacks(foxglove_server_callbacks& c, const WebSocketServerCall
 }  // namespace
 
 FoxgloveResult<WebSocketServer> WebSocketServer::create(
-  WebSocketServerOptions&& options  // NOLINT(cppcoreguidelines-rvalue-reference-param-not-moved)
+  WebSocketServerOptions&& options
 ) {
+  return create(std::move(options), {});
+}
+
+bool CommandDeadline::isFresh() const {
+  return foxglove_command_deadline_is_fresh(deadline_);
+}
+
+FoxgloveResult<WebSocketServer> WebSocketServer::create(
+  WebSocketServerOptions&& options,  // NOLINT(cppcoreguidelines-rvalue-reference-param-not-moved)
+  CommandFreshnessOptions commandFreshness
+) {
+  if (commandFreshness.topics.empty() != !commandFreshness.handler ||
+      (commandFreshness.topics.empty() && commandFreshness.isRegistered)) {
+    return tl::unexpected(FoxgloveError::ValueError);
+  }
   foxglove_internal_register_cpp_wrapper();
 
   foxglove_server_callbacks c_callbacks = {};
@@ -279,7 +294,49 @@ FoxgloveResult<WebSocketServer> WebSocketServer::create(
   c_options.message_backlog_size = options.message_backlog_size.value_or(0);
 
   foxglove_websocket_server* server = nullptr;
-  foxglove_error error = foxglove_server_start(&c_options, &server);
+  foxglove_error error;
+  if (commandFreshness.topics.empty()) {
+    error = foxglove_server_start(&c_options, &server);
+  } else {
+    std::vector<foxglove_string> topicViews;
+    topicViews.reserve(commandFreshness.topics.size());
+    for (const auto& topic : commandFreshness.topics) {
+      topicViews.push_back({topic.data(), topic.size()});
+    }
+    struct CommandCallbacks {
+      FreshCommandHandler handler;
+      CommandFreshnessRegistrationCheck isRegistered;
+    };
+    const bool checkRegistration = static_cast<bool>(commandFreshness.isRegistered);
+    const foxglove_command_callbacks callbacks{
+      new CommandCallbacks{
+        std::move(commandFreshness.handler), std::move(commandFreshness.isRegistered)
+      },
+      [](const void* context, uint32_t clientId, uint32_t channelId, const uint8_t* data, size_t size,
+         const foxglove_command_deadline* deadline) {
+        internal::callbackGuard("onFreshCommand", [&] {
+          const CommandDeadline view(deadline);
+          static_cast<const CommandCallbacks*>(context)->handler(
+            clientId, channelId, reinterpret_cast<const std::byte*>(data), size, view
+          );
+        });
+      },
+      [](const void* context) { delete static_cast<const CommandCallbacks*>(context); },
+      checkRegistration
+        ? +[](const void* context, uint32_t clientId, uint32_t channelId) {
+            bool registered = false;
+            internal::callbackGuard("isFreshCommandRegistered", [&] {
+              registered = static_cast<const CommandCallbacks*>(context)->isRegistered(clientId,
+                                                                                        channelId);
+            });
+            return registered;
+          }
+        : nullptr,
+    };
+    error = foxglove_server_start_with_command_freshness(
+      &c_options, topicViews.data(), topicViews.size(), callbacks, &server
+    );
+  }
   if (error != foxglove_error::FOXGLOVE_ERROR_OK || server == nullptr) {
     return tl::unexpected(static_cast<FoxgloveError>(error));
   }
