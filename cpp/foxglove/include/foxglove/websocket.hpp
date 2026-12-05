@@ -368,11 +368,18 @@ using FreshCommandHandler = std::function<void(
 using CommandFreshnessRegistrationCheck =
   std::function<bool(uint32_t client_id, uint32_t client_channel_id)>;
 
+/// Custom deadline for an exact command topic. Unspecified topics use 100 ms.
+struct CommandTopicDeadline {
+  std::string topic;
+  uint32_t deadline_ms;
+};
+
 /// Exact topics and synchronous callbacks for optional WSS command freshness checks.
 struct CommandFreshnessOptions {
   std::vector<std::string> topics;
   FreshCommandHandler handler;
   CommandFreshnessRegistrationCheck isRegistered;
+  std::vector<CommandTopicDeadline> deadlines = {};
 };
 
 /// A borrowed command deadline. Use it only during the command callback.
@@ -425,6 +432,13 @@ public:
   [[nodiscard]] FoxgloveResult<uint16_t> startWebTransportWithCommands(
     const WebTransportServerOptions& options, const std::vector<std::string>& topics,
     WebTransportCommandHandler handler, WebTransportRegistrationCheck isRegistered = {}
+  ) const;
+
+  /// Start WebTransport command datagrams with custom deadlines for selected topics.
+  [[nodiscard]] FoxgloveResult<uint16_t> startWebTransportWithCommands(
+    const WebTransportServerOptions& options, const std::vector<std::string>& topics,
+    WebTransportCommandHandler handler, WebTransportRegistrationCheck isRegistered,
+    const std::vector<CommandTopicDeadline>& deadlines
   ) const;
 
   /// Get the port on which the server is listening.

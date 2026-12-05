@@ -227,3 +227,47 @@ test('an enabled session requires a decimal u64 binding', async () => {
     assert(f.closed());
   }
 });
+
+test('applies each acknowledged deadline to its own wire expiry and stale-input check', async () => {
+  const f = fixture();
+  await f.open();
+  const ids = [1, 2];
+  f.sock.send(JSON.stringify({ op: 'advertise', channels: ids.map(id => ({ id })) }));
+  f.receive(frame(1, JSON.stringify({ op: 'wt_advertised', channelIds: ids, deadlinesMs: { 1: 250, 2: 60 } })));
+  await flush();
+  await f.clock(10001);
+  const makeCommand = id => {
+    const data = command.slice();
+    new DataView(data.buffer).setUint32(1, id, true);
+    return data;
+  };
+  for (const [id, sample, expiry] of [[1, 1002, 10249n], [2, 1003, 10060n]]) {
+    f.setTime(sample);
+    assert(f.sock.sendCommand(makeCommand(id), sample));
+    await flush();
+    assert.equal(new DataView(f.datagrams.at(-1).buffer).getBigUint64(14), expiry);
+  }
+  f.setTime(1200);
+  assert.equal(f.sock.sendCommand(makeCommand(2), 1100), false);
+  assert.equal(f.sock.sendCommand(makeCommand(1), 1101), true);
+  f.sock.close();
+});
+
+test('malformed or missing channel limits never activate that channel through the legacy default', async () => {
+  const f = fixture();
+  await f.open();
+  const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  f.sock.send(JSON.stringify({ op: 'advertise', channels: ids.map(id => ({ id })) }));
+  const op = 'wt_advertised';
+  const deadlinesMs = { 1: 1, 2: 4294967295, 3: 0, 4: 1.5, 5: '60', 6: 4294967296 };
+  f.receive(frame(1, JSON.stringify({ op, channelIds: ids.slice(0, 7), deadlinesMs })));
+  await flush();
+  f.receive(frame(1, JSON.stringify({ op, channelIds: [8], deadlinesMs: null })));
+  await flush();
+  f.receive(frame(1, JSON.stringify({ op, channelIds: [9], deadlinesMs: [60] })));
+  await flush();
+  f.receive(frame(1, JSON.stringify({ op, channelIds: ids })));
+  await flush();
+  assert.deepEqual(ids.filter(id => f.sock.isAdvertised(id)), [1, 2]);
+  f.sock.close();
+});

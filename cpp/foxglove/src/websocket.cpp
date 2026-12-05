@@ -11,6 +11,17 @@
 namespace foxglove {
 namespace {
 
+std::vector<foxglove_command_topic_deadline> viewCommandDeadlines(
+  const std::vector<CommandTopicDeadline>& deadlines
+) {
+  std::vector<foxglove_command_topic_deadline> views;
+  views.reserve(deadlines.size());
+  for (const auto& entry : deadlines) {
+    views.push_back({{entry.topic.data(), entry.topic.size()}, entry.deadline_ms});
+  }
+  return views;
+}
+
 void forwardOnSubscribe(
   const void* context, uint64_t channel_id, foxglove_client_metadata c_client_metadata
 ) {
@@ -218,7 +229,8 @@ FoxgloveResult<WebSocketServer> WebSocketServer::create(
   CommandFreshnessOptions commandFreshness
 ) {
   if (commandFreshness.topics.empty() != !commandFreshness.handler ||
-      (commandFreshness.topics.empty() && commandFreshness.isRegistered)) {
+      (commandFreshness.topics.empty() &&
+       (commandFreshness.isRegistered || !commandFreshness.deadlines.empty()))) {
     return tl::unexpected(FoxgloveError::ValueError);
   }
   foxglove_internal_register_cpp_wrapper();
@@ -333,8 +345,10 @@ FoxgloveResult<WebSocketServer> WebSocketServer::create(
           }
         : nullptr,
     };
-    error = foxglove_server_start_with_command_freshness(
-      &c_options, topicViews.data(), topicViews.size(), callbacks, &server
+    const auto deadlines = viewCommandDeadlines(commandFreshness.deadlines);
+    error = foxglove_server_start_with_command_freshness_and_deadlines(
+      &c_options, topicViews.data(), topicViews.size(), callbacks, deadlines.data(), deadlines.size(),
+      &server
     );
   }
   if (error != foxglove_error::FOXGLOVE_ERROR_OK || server == nullptr) {
@@ -397,6 +411,16 @@ FoxgloveResult<uint16_t> WebSocketServer::startWebTransportWithCommands(
   const WebTransportServerOptions& options, const std::vector<std::string>& topics,
   WebTransportCommandHandler handler, WebTransportRegistrationCheck isRegistered
 ) const {
+  return startWebTransportWithCommands(
+    options, topics, std::move(handler), std::move(isRegistered), {}
+  );
+}
+
+FoxgloveResult<uint16_t> WebSocketServer::startWebTransportWithCommands(
+  const WebTransportServerOptions& options, const std::vector<std::string>& topics,
+  WebTransportCommandHandler handler, WebTransportRegistrationCheck isRegistered,
+  const std::vector<CommandTopicDeadline>& deadlines
+) const {
   if (!handler) {
     return tl::unexpected(FoxgloveError::ValueError);
   }
@@ -435,7 +459,8 @@ FoxgloveResult<uint16_t> WebSocketServer::startWebTransportWithCommands(
   };
   uint16_t port = 0;
   const auto& tls = options.tls_identity;
-  const foxglove_error error = foxglove_server_start_webtransport_with_commands(
+  const auto deadlineViews = viewCommandDeadlines(deadlines);
+  const foxglove_error error = foxglove_server_start_webtransport_with_commands_and_deadlines(
     impl_.get(),
     {options.host.data(), options.host.size()},
     options.port,
@@ -448,6 +473,8 @@ FoxgloveResult<uint16_t> WebSocketServer::startWebTransportWithCommands(
     topicViews.data(),
     topicViews.size(),
     callbacks,
+    deadlineViews.data(),
+    deadlineViews.size(),
     &port
   );
   if (error != foxglove_error::FOXGLOVE_ERROR_OK) {

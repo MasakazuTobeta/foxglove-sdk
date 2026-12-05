@@ -35,7 +35,7 @@ mod poller;
 mod send_lossy;
 
 #[cfg(feature = "websocket-tls")]
-use super::command_freshness::{CommandSession, FreshnessControl};
+use super::command_freshness::{CommandSession, FreshnessControl, registration_ack};
 pub(super) use poller::Transport;
 use poller::{Inbound, Poller};
 
@@ -508,16 +508,17 @@ impl ConnectedClient {
             if let Some(session) = _inbound.freshness.as_mut()
                 && let Some(channel) = _registered
                 && session.can_register(&channel)
-                && session.register(Client::new(self), &channel)
+                && let Some(deadline) = session.register(Client::new(self), &channel)
             {
-                accepted.push(u32::from(channel.id));
+                accepted.push((u32::from(channel.id), deadline));
             }
         }
         #[cfg(feature = "websocket-tls")]
         if _inbound.freshness.is_some() {
-            self.send_control_msg(Message::text(
-                serde_json::json!({"op":"command_advertised","channelIds":accepted}).to_string(),
-            ));
+            self.send_control_msg(Message::text(registration_ack(
+                "command_advertised",
+                &accepted,
+            )));
         }
     }
 
@@ -536,14 +537,12 @@ impl ConnectedClient {
             let id = channel.id;
             if commands.freshness.can_register(&channel)
                 && let Some(channel) = self.register_client_channel(server, channel)
-                && commands.freshness.register(Client::new(self), &channel)
+                && let Some(deadline) = commands.freshness.register(Client::new(self), &channel)
             {
-                accepted.push(u32::from(id));
+                accepted.push((u32::from(id), deadline));
             }
         }
-        self.send_control_msg(Message::text(
-            serde_json::json!({"op":"wt_advertised","channelIds":accepted}).to_string(),
-        ));
+        self.send_control_msg(Message::text(registration_ack("wt_advertised", &accepted)));
     }
 
     #[cfg(feature = "webtransport")]

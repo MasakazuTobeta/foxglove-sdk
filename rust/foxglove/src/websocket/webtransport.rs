@@ -350,7 +350,7 @@ mod tests {
             assert_eq!(json(&mut stream).await["capabilities"], serde_json::json!(["clientPublish"]));
             stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"},{"id":2,"topic":"/bench/denied","encoding":"json","schemaName":"test"},{"id":3,"topic":"/bench/command","encoding":"json","schemaName":"invalid"}]}"#))
                 .await.expect("register channels");
-            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[1]}));
+            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[1],"deadlinesMs":{"1":100}}));
 
             use bytes::{BufMut, BytesMut};
             let payload = bytes::Bytes::from_static(&[1, 1, 0, 0, 0, b'R']);
@@ -384,10 +384,10 @@ mod tests {
             assert_eq!(receipts.recv().await, Some((vec![b'B'], true)));
             assert!(receipts.try_recv().is_err());
 
-            stream.send(Message::text(r#"{"op":"unadvertise","channelIds":[1]}"#)).await.expect("retire channel");
+            stream.send(Message::text(r#"{"op":"unadvertise","channelIds":[1],"deadlinesMs":{"1":100}}"#)).await.expect("retire channel");
             stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"}]}"#))
                 .await.expect("attempt to reuse ID");
-            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[]}));
+            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[],"deadlinesMs":{}}));
             client.close(wtransport::VarInt::from_u32(0), b"");
             server.stop().wait().await;
         }).await.expect("WebTransport integration timeout");

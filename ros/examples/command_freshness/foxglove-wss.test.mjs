@@ -149,3 +149,41 @@ test('rejects malformed session IDs, repeated capabilities and oversized command
   assert.equal(f.socket.readyState, 3);
   assert.equal(f.ws.commandSession, undefined);
 });
+
+test('applies each acknowledged deadline to its own wire expiry and stale-input check', () => {
+  const f = fixture();
+  f.open(); f.capability();
+  const ids = [1, 2];
+  f.ws.send(JSON.stringify({ op: 'advertise', channels: ids.map(id => ({ id })) }));
+  f.reply({ op: 'command_advertised', channelIds: ids, deadlinesMs: { 1: 250, 2: 60 } });
+  f.time(1002); f.reply({ op: 'clock', id: 1, clock_ms: 10001 });
+  const makeCommand = id => {
+    const data = command.slice();
+    new DataView(data.buffer).setUint32(1, id, true);
+    return data;
+  };
+  for (const [id, sample, expiry] of [[1, 1002, 10249n], [2, 1003, 10060n]]) {
+    f.time(sample);
+    assert(f.ws.sendCommand(makeCommand(id), sample));
+    assert.equal(new DataView(f.writes.at(-1).buffer).getBigUint64(14), expiry);
+  }
+  f.time(1200);
+  assert.equal(f.ws.sendCommand(makeCommand(2), 1100), false);
+  assert.equal(f.ws.sendCommand(makeCommand(1), 1101), true);
+  f.ws.close();
+});
+
+test('malformed or missing channel limits never activate that channel through the legacy default', () => {
+  const f = fixture();
+  f.open(); f.capability();
+  const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  f.ws.send(JSON.stringify({ op: 'advertise', channels: ids.map(id => ({ id })) }));
+  const op = 'command_advertised';
+  const deadlinesMs = { 1: 1, 2: 4294967295, 3: 0, 4: 1.5, 5: '60', 6: 4294967296 };
+  f.reply({ op, channelIds: ids.slice(0, 7), deadlinesMs });
+  f.reply({ op, channelIds: [8], deadlinesMs: null });
+  f.reply({ op, channelIds: [9], deadlinesMs: [60] });
+  f.reply({ op, channelIds: ids });
+  assert.deepEqual(ids.filter(id => f.ws.isAdvertised(id)), [1, 2]);
+  f.ws.close();
+});

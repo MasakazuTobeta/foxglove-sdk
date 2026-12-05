@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cinttypes>
 #include <filesystem>
 #include <fstream>
@@ -236,11 +237,57 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
     throw std::invalid_argument(
       "webtransport_command_topics requires webtransport and the clientPublish capability");
   }
+  std::map<std::string, std::string> resolvedTopics;
   for (const auto* topics : {&freshnessTopics, &webTransportCommandTopics}) {
     for (const auto& topic : *topics) {
-      _freshnessProtectedTopics.insert(get_node_topics_interface()->resolve_topic_name(topic));
+      const auto resolved = get_node_topics_interface()->resolve_topic_name(topic);
+      _freshnessProtectedTopics.insert(resolved);
+      resolvedTopics.emplace(topic, resolved);
     }
   }
+  std::map<std::string, uint32_t> commandDeadlines;
+  std::unordered_set<std::string> configuredDeadlineNames;
+  const auto deadlineSettings =
+    this->get_parameter(PARAM_COMMAND_FRESHNESS_DEADLINES).as_string_array();
+  for (const auto& setting : deadlineSettings) {
+    const auto separator = setting.find('=');
+    if (separator == std::string::npos || separator == 0) {
+      throw std::invalid_argument("command_freshness_deadlines entries must be topic=milliseconds");
+    }
+    const auto topic = setting.substr(0, separator);
+    const auto* valueEnd = setting.data() + setting.size();
+    uint32_t milliseconds = 0;
+    const auto parsed = std::from_chars(setting.data() + separator + 1, valueEnd, milliseconds);
+    if (parsed.ec != std::errc{} || parsed.ptr != valueEnd || milliseconds == 0) {
+      throw std::invalid_argument("Invalid command freshness deadline for " + topic);
+    }
+    const auto resolved = resolvedTopics.find(topic);
+    if (resolved == resolvedTopics.end()) {
+      throw std::invalid_argument(
+        "Deadline topic is outside the enabled freshness topic lists: " + topic);
+    }
+    if (!configuredDeadlineNames.insert(topic).second) {
+      throw std::invalid_argument("Duplicate command freshness deadline for " + topic);
+    }
+    const auto [entry, inserted] = commandDeadlines.emplace(resolved->second, milliseconds);
+    if (!inserted && entry->second != milliseconds) {
+      throw std::invalid_argument("Conflicting command freshness deadlines for " + resolved->second);
+    }
+  }
+#if defined(FOXGLOVE_BRIDGE_COMMAND_FRESHNESS) || defined(FOXGLOVE_WEBTRANSPORT)
+  const auto deadlinesFor = [&commandDeadlines, &resolvedTopics](
+                              const std::vector<std::string>& topics) {
+    std::vector<foxglove::CommandTopicDeadline> deadlines;
+    std::unordered_set<std::string> seen;
+    for (const auto& topic : topics) {
+      const auto deadline = commandDeadlines.find(resolvedTopics.at(topic));
+      if (deadline != commandDeadlines.end() && seen.insert(topic).second) {
+        deadlines.push_back({topic, deadline->second});
+      }
+    }
+    return deadlines;
+  };
+#endif
   sdkServerOptions.host = address;
   sdkServerOptions.port = port;
   sdkServerOptions.supported_encodings = {"cdr", "json"};
@@ -335,6 +382,7 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
           std::lock_guard<std::mutex> lock(_clientAdvertisementsMutex);
           return _clientAdvertisedTopics.count({channelId, clientId}) != 0;
         },
+        deadlinesFor(freshnessTopics),
       });
   }();
 #else
@@ -569,7 +617,7 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
                               [this](ClientId clientId, ChannelId channelId) {
                                 std::lock_guard<std::mutex> lock(_clientAdvertisementsMutex);
                                 return _clientAdvertisedTopics.count({channelId, clientId}) != 0;
-                              });
+                              }, deadlinesFor(webTransportCommandTopics));
     if (!result.has_value()) {
       throw std::runtime_error(std::string("Failed to start WebTransport listener: ") +
                                foxglove::strerror(result.error()));
