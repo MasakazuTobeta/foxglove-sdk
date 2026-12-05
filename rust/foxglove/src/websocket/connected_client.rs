@@ -6,14 +6,11 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use bimap::BiHashMap;
 use flume::TrySendError;
 use send_lossy::SendLossyResult;
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::sink_channel_filter::SinkChannelFilter;
 use crate::websocket::PlaybackControlRequest;
-use crate::websocket::streams::ServerStream;
 use crate::{ChannelId, Context, FoxgloveError, Metadata, RawChannel, Sink, SinkId};
 
 use self::ws_protocol::server::advertise_schema_table::SchemaTable;
@@ -38,6 +35,7 @@ mod poller;
 mod send_lossy;
 
 use poller::Poller;
+pub(super) use poller::Transport;
 
 const MAX_SEND_RETRIES: usize = 10;
 const ADVERTISE_CHANNEL_BATCH_SIZE: usize = 100;
@@ -64,6 +62,7 @@ pub(super) struct ConnectedClient {
     sink_id: SinkId,
     /// The subprotocol negotiated during the handshake.
     subprotocol: Subprotocol,
+    read_only: bool,
     channel_filter: Option<Arc<dyn SinkChannelFilter>>,
     context: Weak<Context>,
     poller: parking_lot::Mutex<Option<Poller>>,
@@ -166,7 +165,7 @@ impl ConnectedClient {
     pub fn new(
         context: &Weak<Context>,
         server: &Weak<Server>,
-        websocket: WebSocketStream<ServerStream<TcpStream>>,
+        transport: Transport,
         subprotocol: Subprotocol,
         addr: SocketAddr,
         message_backlog_size: usize,
@@ -181,10 +180,11 @@ impl ConnectedClient {
             weak_self: weak_self.clone(),
             sink_id: SinkId::next(),
             subprotocol,
+            read_only: transport.is_read_only(),
             context: context.clone(),
             channel_filter,
             poller: parking_lot::Mutex::new(Some(Poller::new(
-                websocket,
+                transport,
                 data_plane_rx.clone(),
                 control_plane_rx,
                 shutdown_rx,
@@ -206,6 +206,10 @@ impl ConnectedClient {
 
     pub fn id(&self) -> ClientId {
         self.id
+    }
+
+    pub(super) fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn sink_id(&self) -> SinkId {
@@ -268,6 +272,16 @@ impl ConnectedClient {
         let Some(server) = self.server.upgrade() else {
             return;
         };
+
+        if self.read_only
+            && !matches!(
+                msg,
+                ClientMessage::Subscribe(_) | ClientMessage::Unsubscribe(_)
+            )
+        {
+            self.send_error("WebTransport supports subscriptions only".to_string());
+            return;
+        }
 
         match msg {
             ClientMessage::Subscribe(msg) => self.on_subscribe(server, msg),

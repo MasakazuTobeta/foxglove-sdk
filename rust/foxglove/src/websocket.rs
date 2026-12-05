@@ -15,6 +15,8 @@ mod streams;
 mod subscription;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "webtransport")]
+mod webtransport;
 #[doc(hidden)]
 pub mod ws_protocol;
 
