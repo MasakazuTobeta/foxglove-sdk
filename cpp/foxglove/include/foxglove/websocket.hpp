@@ -358,11 +358,18 @@ using FreshCommandHandler = std::function<void(
 using CommandFreshnessRegistrationCheck =
   std::function<bool(uint32_t client_id, uint32_t client_channel_id)>;
 
+/// Custom deadline for an exact command topic. Unspecified topics use 100 ms.
+struct CommandTopicDeadline {
+  std::string topic;
+  uint32_t deadline_ms;
+};
+
 /// Exact topics and synchronous callbacks for optional WSS command freshness checks.
 struct CommandFreshnessOptions {
   std::vector<std::string> topics;
   FreshCommandHandler handler;
   CommandFreshnessRegistrationCheck isRegistered;
+  std::vector<CommandTopicDeadline> deadlines = {};
 };
 
 /// @brief A WebSocket server for visualization in Foxglove.

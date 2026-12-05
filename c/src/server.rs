@@ -407,6 +407,34 @@ pub unsafe extern "C" fn foxglove_server_start(
     }
 }
 
+/// An exact topic name and its deadline in milliseconds.
+#[repr(C)]
+pub struct FoxgloveCommandTopicDeadline {
+    pub topic: FoxgloveString,
+    pub deadline_ms: u32,
+}
+
+unsafe fn parse_command_deadlines(
+    deadlines: *const FoxgloveCommandTopicDeadline,
+    deadline_count: usize,
+) -> Result<Vec<(String, u32)>, FoxgloveError> {
+    if deadline_count == 0 {
+        return Ok(Vec::new());
+    }
+    if deadlines.is_null() || deadline_count > 256 {
+        return Err(FoxgloveError::ValueError);
+    }
+    let deadlines = unsafe { std::slice::from_raw_parts(deadlines, deadline_count) };
+    deadlines
+        .iter()
+        .map(|entry| {
+            let topic =
+                unsafe { entry.topic.as_utf8_str() }.map_err(|_| FoxgloveError::Utf8Error)?;
+            Ok((topic.to_owned(), entry.deadline_ms))
+        })
+        .collect()
+}
+
 /// Borrowed freshness-checked command deadline. Valid only during the command callback.
 pub struct FoxgloveCommandDeadline {
     _private: (),
@@ -486,6 +514,36 @@ pub unsafe extern "C" fn foxglove_server_start_with_command_freshness(
     callbacks: FoxgloveCommandCallbacks,
     server: *mut *mut FoxgloveWebSocketServer,
 ) -> FoxgloveError {
+    unsafe {
+        foxglove_server_start_with_command_freshness_and_deadlines(
+            options,
+            topics,
+            topic_count,
+            callbacks,
+            std::ptr::null(),
+            0,
+            server,
+        )
+    }
+}
+
+/// Like `foxglove_server_start_with_command_freshness` with optional exact per-topic deadlines in milliseconds.
+///
+/// # Safety
+///
+/// See the original entry point. A nonempty deadlines array and its topic strings must be
+/// readable for the specified lengths.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn foxglove_server_start_with_command_freshness_and_deadlines(
+    options: &FoxgloveServerOptions,
+    topics: *const FoxgloveString,
+    topic_count: usize,
+    callbacks: FoxgloveCommandCallbacks,
+    deadlines: *const FoxgloveCommandTopicDeadline,
+    deadline_count: usize,
+    server: *mut *mut FoxgloveWebSocketServer,
+) -> FoxgloveError {
     if server.is_null()
         || options.tls_cert.is_null()
         || options.tls_key.is_null()
@@ -528,7 +586,14 @@ pub unsafe extern "C" fn foxglove_server_start_with_command_freshness(
     } else {
         policy
     };
-    unsafe { result_to_c(do_foxglove_server_start(options, Some(policy)), server) }
+    let deadlines = match unsafe { parse_command_deadlines(deadlines, deadline_count) } {
+        Ok(deadlines) => deadlines,
+        Err(error) => return error,
+    };
+    let result = policy
+        .with_topic_deadlines(deadlines)
+        .and_then(|policy| unsafe { do_foxglove_server_start(options, Some(policy)) });
+    unsafe { result_to_c(result, server) }
 }
 
 unsafe fn do_foxglove_server_start(
@@ -1277,5 +1342,45 @@ impl foxglove::websocket::ServerListener for FoxgloveServerCallbacks {
 
         // SAFETY: playback_control_request stays valid for the duration of this call
         unsafe { c_playback_state.to_native().ok() }
+    }
+}
+
+#[cfg(test)]
+mod command_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn borrows_and_copies_exact_topic_deadlines() {
+        let entries = [
+            FoxgloveCommandTopicDeadline {
+                topic: FoxgloveString {
+                    data: c"/bench/command".as_ptr(),
+                    len: 14,
+                },
+                deadline_ms: 250,
+            },
+            FoxgloveCommandTopicDeadline {
+                topic: FoxgloveString {
+                    data: c"/bench/other".as_ptr(),
+                    len: 12,
+                },
+                deadline_ms: 60,
+            },
+        ];
+        let values = unsafe { parse_command_deadlines(entries.as_ptr(), entries.len()) }.unwrap();
+        assert_eq!(
+            values,
+            [
+                ("/bench/command".to_owned(), 250),
+                ("/bench/other".to_owned(), 60)
+            ]
+        );
+        assert!(
+            unsafe { parse_command_deadlines(std::ptr::null(), 0) }
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unsafe { parse_command_deadlines(std::ptr::null(), 1) }.is_err());
+        assert!(unsafe { parse_command_deadlines(entries.as_ptr(), 257) }.is_err());
     }
 }

@@ -3,6 +3,14 @@ const MAX_FRAME = 512;
 const HOLDOVER_MS = 15_000;
 const MAX_RELATIVE_DRIFT = 0.002;
 
+function channelDeadline(message, id) {
+  if (!Object.hasOwn(message, 'deadlinesMs')) return 100;
+  const limits = message.deadlinesMs;
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits) || !Object.hasOwn(limits, id)) return 'invalid';
+  const ms = limits[id];
+  return Number.isInteger(ms) && ms >= 1 && ms <= 0xffffffff ? ms : 'invalid';
+}
+
 function bytesOf(value) {
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
@@ -61,7 +69,7 @@ export class FoxgloveWss extends EventTarget {
   get bufferedAmount() { return this.#socket.bufferedAmount; }
   get commandSession() { return this.#session?.toString(); }
   get lastSequence() { return this.#sequence; }
-  isAdvertised(id) { return this.readyState === 1 && this.#session !== undefined && this.#channels.get(id) === 'active'; }
+  isAdvertised(id) { return this.readyState === 1 && this.#session !== undefined && Number.isInteger(this.#channels.get(id)); }
   close(code, reason) { this.#cancel(this.#timer); this.#socket.close(code, reason); }
 
   #emit(event) {
@@ -83,7 +91,7 @@ export class FoxgloveWss extends EventTarget {
       this.#probeClock();
     } else if (message.op === 'command_advertised' && this.#session !== undefined) {
       for (const id of message.channelIds) {
-        if (this.#channels.get(id) === 'pending') this.#channels.set(id, 'active');
+        if (this.#channels.get(id) === 'pending') this.#channels.set(id, channelDeadline(message, id));
       }
     } else if (message.op === 'clock' && this.#probe && message.id === this.#probe.id) {
       const sent = this.#probe.sent;
@@ -148,8 +156,9 @@ export class FoxgloveWss extends EventTarget {
     if (!this.isAdvertised(channel) || bytes.length + 22 > MAX_FRAME || this.bufferedAmount !== 0 || this.#sequence === 0xffffffff) return false;
     const c = this.#bounds;
     if (!c || now < c.at || now - c.at > HOLDOVER_MS) return false;
-    const expires = Math.floor(sampledAt + c.lo - Math.abs(sampledAt - c.at) * MAX_RELATIVE_DRIFT + 99);
-    if (!Number.isSafeInteger(expires) || expires < 99 || now + c.hi + (now - c.at) * MAX_RELATIVE_DRIFT >= expires) return false;
+    const slack = this.#channels.get(channel) - 1; // Reserve one millisecond for clock quantization.
+    const expires = Math.floor(sampledAt + c.lo - Math.abs(sampledAt - c.at) * MAX_RELATIVE_DRIFT + slack);
+    if (!Number.isSafeInteger(expires) || expires < slack || now + c.hi + (now - c.at) * MAX_RELATIVE_DRIFT >= expires) return false;
     const frame = new Uint8Array(22 + bytes.length);
     const header = new DataView(frame.buffer);
     frame[0] = 0x43;

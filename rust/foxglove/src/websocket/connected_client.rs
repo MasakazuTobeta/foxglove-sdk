@@ -40,7 +40,7 @@ mod send_lossy;
 use poller::Poller;
 
 #[cfg(feature = "websocket-tls")]
-use super::command_freshness::{CommandSession, FreshnessControl};
+use super::command_freshness::{CommandSession, FreshnessControl, registration_ack};
 #[derive(Default)]
 struct FreshnessState {
     #[cfg(feature = "websocket-tls")]
@@ -497,16 +497,17 @@ impl ConnectedClient {
             #[cfg(feature = "websocket-tls")]
             if let Some(session) = _freshness.session.as_mut()
                 && session.can_register(&client_channel)
-                && session.register(Client::new(self), &client_channel)
+                && let Some(deadline) = session.register(Client::new(self), &client_channel)
             {
-                accepted.push(u32::from(client_channel.id));
+                accepted.push((u32::from(client_channel.id), deadline));
             }
         }
         #[cfg(feature = "websocket-tls")]
         if _freshness.session.is_some() {
-            self.send_control_msg(Message::text(
-                serde_json::json!({"op":"command_advertised","channelIds":accepted}).to_string(),
-            ));
+            self.send_control_msg(Message::text(registration_ack(
+                "command_advertised",
+                &accepted,
+            )));
         }
     }
 

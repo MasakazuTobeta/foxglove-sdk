@@ -62,6 +62,12 @@ void declareParameters(rclcpp::Node* node) {
   node->declare_parameter(PARAM_COMMAND_FRESHNESS_TOPICS, std::vector<std::string>{},
                           freshnessTopicsDescription);
 
+  auto deadlinesDescription = freshnessTopicsDescription;
+  deadlinesDescription.name = PARAM_COMMAND_FRESHNESS_DEADLINES;
+  deadlinesDescription.description = "Per-topic command deadlines as topic=milliseconds";
+  node->declare_parameter(PARAM_COMMAND_FRESHNESS_DEADLINES, std::vector<std::string>{},
+                          deadlinesDescription);
+
   auto certfileDescription = rcl_interfaces::msg::ParameterDescriptor{};
   certfileDescription.name = PARAM_CERTFILE;
   certfileDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;

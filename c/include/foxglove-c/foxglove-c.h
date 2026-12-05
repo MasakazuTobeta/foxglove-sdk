@@ -3422,6 +3422,16 @@ typedef struct foxglove_command_callbacks {
 
 #if !defined(__wasm__)
 /**
+ * An exact topic name and its deadline in milliseconds.
+ */
+typedef struct foxglove_command_topic_deadline {
+  struct foxglove_string topic;
+  uint32_t deadline_ms;
+} foxglove_command_topic_deadline;
+#endif
+
+#if !defined(__wasm__)
+/**
  * A schema describing either a WebSocket service request or response.
  */
 typedef struct foxglove_service_message_schema {
@@ -6965,6 +6975,24 @@ foxglove_error foxglove_server_start_with_command_freshness(const struct foxglov
                                                             size_t topic_count,
                                                             struct foxglove_command_callbacks callbacks,
                                                             struct foxglove_websocket_server **server);
+#endif
+
+#if !defined(__wasm__)
+/**
+ * Like `foxglove_server_start_with_command_freshness` with optional exact per-topic deadlines in milliseconds.
+ *
+ * # Safety
+ *
+ * See the original entry point. A nonempty deadlines array and its topic strings must be
+ * readable for the specified lengths.
+ */
+foxglove_error foxglove_server_start_with_command_freshness_and_deadlines(const struct foxglove_server_options *FOXGLOVE_NONNULL options,
+                                                                          const struct foxglove_string *topics,
+                                                                          size_t topic_count,
+                                                                          struct foxglove_command_callbacks callbacks,
+                                                                          const struct foxglove_command_topic_deadline *deadlines,
+                                                                          size_t deadline_count,
+                                                                          struct foxglove_websocket_server **server);
 #endif
 
 #if !defined(__wasm__)
