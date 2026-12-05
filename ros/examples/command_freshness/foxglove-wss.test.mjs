@@ -54,7 +54,8 @@ test('negotiates SDK v1 on WSS, sends opt-in before open and preserves Foxglove 
   f.reply({ op: 'advertise', channels: [] });
   assert.strictEqual(reads[0], video);
   assert.deepEqual(JSON.parse(reads[1]), { op: 'advertise', channels: [] });
-  assert.throws(() => f.ws.send(command), /sendCommand/);
+  f.ws.send(command); // Untracked ordinary Foxglove channel.
+  assert.deepEqual(f.writes.at(-1), command);
   assert.throws(() => f.ws.send(Uint8Array.of(0x43, 5)), /sendCommand/);
   f.ws.send(Uint8Array.of(2, 77));
   assert.deepEqual(f.writes.at(-1), Uint8Array.of(2, 77));
@@ -186,4 +187,38 @@ test('malformed or missing channel limits never activate that channel through th
   f.reply({ op, channelIds: ids });
   assert.deepEqual(ids.filter(id => f.ws.isAdvertised(id)), [1, 2]);
   f.ws.close();
+});
+
+test('unlimited publication accepts a null per-channel limit without clock calibration', () => {
+  const f = fixture();
+  f.open(); f.capability(); f.ws.send(ad);
+  assert.throws(() => f.ws.send(command), /sendCommand/);
+  f.reply({ op: 'command_advertised', channelIds: [id], deadlinesMs: { [id]: null } });
+  assert(f.ws.isAdvertised(id));
+  f.time(20000);
+  assert(f.ws.sendCommand(command, 1001));
+  const frame = f.writes.at(-1), header = new DataView(frame.buffer);
+  assert.equal(header.getBigUint64(2), BigInt(session));
+  assert.equal(header.getUint32(10), 1);
+  assert.equal(header.getBigUint64(14), 0n);
+  assert.deepEqual(frame.slice(22), command);
+  assert.equal(f.ws.sendCommand(command, 1001), false);
+  f.socket.bufferedAmount = 1;
+  assert.equal(f.ws.sendCommand(command, 20000), false);
+  assert.equal(f.ws.lastSequence, 1);
+  f.ws.send(command);
+  assert.deepEqual(f.writes.at(-1), command);
+  f.ws.send(JSON.stringify({ op: 'unadvertise', channelIds: [id] }));
+  assert.throws(() => f.ws.send(command), /sendCommand/);
+  f.ws.close();
+});
+
+test('ordinary publication cannot bypass an acknowledged or malformed bound', () => {
+  for (const deadlinesMs of [{ [id]: 100 }, { [id]: 0 }, {}, null]) {
+    const f = fixture();
+    f.open(); f.capability(); f.ws.send(ad);
+    f.reply({ op: 'command_advertised', channelIds: [id], deadlinesMs });
+    assert.throws(() => f.ws.send(command), /sendCommand/);
+    f.ws.close();
+  }
 });

@@ -8,6 +8,7 @@ function channelDeadline(message, id) {
   const limits = message.deadlinesMs;
   if (!limits || typeof limits !== 'object' || Array.isArray(limits) || !Object.hasOwn(limits, id)) return 'invalid';
   const ms = limits[id];
+  if (ms === null) return 0; // An explicit null requests an unlimited command.
   return Number.isInteger(ms) && ms >= 1 && ms <= 0xffffffff ? ms : 'invalid';
 }
 
@@ -125,7 +126,14 @@ export class FoxgloveWss extends EventTarget {
     if (this.readyState !== 1) throw Error('WSS is not open');
     if (typeof data !== 'string') {
       const bytes = bytesOf(data);
-      if (bytes[0] === 1 || bytes[0] === 0x43) throw TypeError('Use sendCommand(frame, sampledAt) for publication');
+      if (bytes[0] === 0x43) throw TypeError('Use sendCommand(frame, sampledAt) for a command envelope');
+      if (bytes[0] === 1) {
+        if (bytes.length < 5) throw TypeError('Incomplete Foxglove client message data');
+        const channel = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1, true);
+        if (this.#channels.has(channel) && this.#channels.get(channel) !== 0) {
+          throw TypeError('Use sendCommand(frame, sampledAt) for a guarded publication');
+        }
+      }
       this.#socket.send(bytes);
       return;
     }
@@ -154,11 +162,15 @@ export class FoxgloveWss extends EventTarget {
     if (bytes.length < 5 || bytes[0] !== 1) throw TypeError('Expected Foxglove client message data');
     const channel = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1, true);
     if (!this.isAdvertised(channel) || bytes.length + 22 > MAX_FRAME || this.bufferedAmount !== 0 || this.#sequence === 0xffffffff) return false;
-    const c = this.#bounds;
-    if (!c || now < c.at || now - c.at > HOLDOVER_MS) return false;
-    const slack = this.#channels.get(channel) - 1; // Reserve one millisecond for clock quantization.
-    const expires = Math.floor(sampledAt + c.lo - Math.abs(sampledAt - c.at) * MAX_RELATIVE_DRIFT + slack);
-    if (!Number.isSafeInteger(expires) || expires < slack || now + c.hi + (now - c.at) * MAX_RELATIVE_DRIFT >= expires) return false;
+    const deadlineMs = this.#channels.get(channel);
+    let expires = 0;
+    if (deadlineMs > 0) {
+      const c = this.#bounds;
+      if (!c || now < c.at || now - c.at > HOLDOVER_MS) return false;
+      const slack = deadlineMs - 1; // Reserve one millisecond for clock quantization.
+      expires = Math.floor(sampledAt + c.lo - Math.abs(sampledAt - c.at) * MAX_RELATIVE_DRIFT + slack);
+      if (!Number.isSafeInteger(expires) || expires <= 0 || expires < slack || now + c.hi + (now - c.at) * MAX_RELATIVE_DRIFT >= expires) return false;
+    }
     const frame = new Uint8Array(22 + bytes.length);
     const header = new DataView(frame.buffer);
     frame[0] = 0x43;

@@ -358,7 +358,7 @@ using FreshCommandHandler = std::function<void(
 using CommandFreshnessRegistrationCheck =
   std::function<bool(uint32_t client_id, uint32_t client_channel_id)>;
 
-/// Custom deadline for an exact command topic. Unspecified topics use 100 ms.
+/// Finite deadline for an exact command topic. Omission imposes no deadline.
 struct CommandTopicDeadline {
   std::string topic;
   uint32_t deadline_ms;

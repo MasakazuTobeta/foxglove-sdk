@@ -395,7 +395,7 @@ impl ConnectedClient {
         if server
             .command_freshness
             .as_ref()
-            .is_some_and(|policy| policy.protects(&client_channel.topic))
+            .is_some_and(|policy| policy.requires_deadline(&client_channel.topic))
         {
             self.send_error("This topic requires a deadline-checked command frame".to_string());
             return;
@@ -497,9 +497,9 @@ impl ConnectedClient {
             #[cfg(feature = "websocket-tls")]
             if let Some(session) = _freshness.session.as_mut()
                 && session.can_register(&client_channel)
-                && let Some(deadline) = session.register(Client::new(self), &client_channel)
+                && let Some(registration) = session.register(Client::new(self), &client_channel)
             {
-                accepted.push((u32::from(client_channel.id), deadline));
+                accepted.push(registration);
             }
         }
         #[cfg(feature = "websocket-tls")]
