@@ -17,6 +17,7 @@ endif()
 option(USE_PACKAGE_MANAGER_DEPENDENCIES
   "Try to find dependencies provided by the local package manager, and if not found, fall back to building them from source"
   ON)
+option(FOXGLOVE_WEBTRANSPORT "Build with WebTransport listener support" OFF)
 option(FOXGLOVE_REMOTE_ACCESS "Build with remote access gateway support" OFF)
 option(FOXGLOVE_BUILD_INTEGRATION_TESTS "Build LiveKit integration tests (requires FOXGLOVE_REMOTE_ACCESS)" OFF)
 option(FOXGLOVE_BUILD_EXAMPLES "Build example programs" OFF)
@@ -187,6 +188,10 @@ if(FOXGLOVE_PREBUILT_LIB_DIR)
     endforeach()
   endif()
 else()
+  set(_foxglove_transport_features)
+  if(FOXGLOVE_WEBTRANSPORT)
+    list(APPEND _foxglove_transport_features webtransport)
+  endif()
   if(FOXGLOVE_REMOTE_ACCESS)
     # RA builds only produce the cdylib (shared library). A staticlib is not provided because
     # the LiveKit/WebRTC dependency has strict ABI requirements and would leak internal symbols
@@ -195,13 +200,14 @@ else()
       MANIFEST_PATH ../c/Cargo.toml
       CRATES foxglove_c
       CRATE_TYPES cdylib
-      FEATURES remote-access
+      FEATURES remote-access ${_foxglove_transport_features}
       FLAGS ${SANITIZER_CARGO_FLAGS}
     )
   else()
     corrosion_import_crate(
       MANIFEST_PATH ../c/Cargo.toml
       CRATES foxglove_c
+      FEATURES ${_foxglove_transport_features}
       FLAGS ${SANITIZER_CARGO_FLAGS}
     )
   endif()

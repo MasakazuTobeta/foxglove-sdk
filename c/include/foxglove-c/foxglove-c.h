@@ -6972,6 +6972,31 @@ foxglove_error foxglove_server_remove_service(const struct foxglove_websocket_se
 
 #if !defined(__wasm__)
 /**
+ * Start the optional WebTransport listener on this existing server.
+ *
+ * A zero port requests an ephemeral UDP port. The certificate and private key are PEM encoded.
+ * The origin and token are required. The existing server stop function closes both listeners.
+ * Builds without the webtransport feature return value error.
+ *
+ * # Safety
+ *
+ * Each string and non-empty TLS byte slice must be readable for its specified length.
+ * The bound_port pointer, when present, must be writable.
+ */
+foxglove_error foxglove_server_start_webtransport(const struct foxglove_websocket_server *server,
+                                                  struct foxglove_string host,
+                                                  uint16_t port,
+                                                  const uint8_t *cert,
+                                                  size_t cert_len,
+                                                  const uint8_t *key,
+                                                  size_t key_len,
+                                                  struct foxglove_string origin,
+                                                  struct foxglove_string token,
+                                                  uint16_t *bound_port);
+#endif
+
+#if !defined(__wasm__)
+/**
  * Get the port on which the server is listening.
  */
 uint16_t foxglove_server_get_port(struct foxglove_websocket_server *server);

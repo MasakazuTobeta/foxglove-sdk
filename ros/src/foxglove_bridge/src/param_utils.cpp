@@ -68,6 +68,34 @@ void declareParameters(rclcpp::Node* node) {
   keyfileDescription.read_only = true;
   node->declare_parameter(PARAM_KEYFILE, "", keyfileDescription);
 
+  auto webTransportDescription = useTlsDescription;
+  webTransportDescription.name = PARAM_WEBTRANSPORT;
+  webTransportDescription.description = "Enable the experimental WebTransport listener";
+  node->declare_parameter(PARAM_WEBTRANSPORT, false, webTransportDescription);
+
+  auto webTransportPortDescription = portDescription;
+  webTransportPortDescription.name = PARAM_WEBTRANSPORT_PORT;
+  webTransportPortDescription.description = "UDP port of the WebTransport listener";
+  webTransportPortDescription.additional_constraints =
+    "Must be a valid UDP port number, or 0 to use a random port";
+  node->declare_parameter(PARAM_WEBTRANSPORT_PORT, int64_t{8766}, webTransportPortDescription);
+
+  const auto declareWebTransportString = [node](const char* name, const char* value,
+                                                const char* description) {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.name = name;
+    descriptor.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;
+    descriptor.read_only = true;
+    descriptor.description = description;
+    node->declare_parameter(name, std::string(value), descriptor);
+  };
+  declareWebTransportString(PARAM_WEBTRANSPORT_ADDRESS, "127.0.0.1", "WebTransport bind address");
+  declareWebTransportString(PARAM_WEBTRANSPORT_ORIGIN, "", "Exact HTTPS origin for WebTransport");
+  declareWebTransportString(PARAM_WEBTRANSPORT_CERTFILE, "", "WebTransport TLS certificate path");
+  declareWebTransportString(PARAM_WEBTRANSPORT_KEYFILE, "", "WebTransport TLS private key path");
+  declareWebTransportString(PARAM_WEBTRANSPORT_TOKEN_FILE, "",
+                            "WebTransport authentication token file");
+
   auto minQosDepthDescription = rcl_interfaces::msg::ParameterDescriptor{};
   minQosDepthDescription.name = PARAM_MIN_QOS_DEPTH;
   minQosDepthDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER;

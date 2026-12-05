@@ -664,6 +664,78 @@ pub unsafe extern "C" fn foxglove_server_remove_service(
     FoxgloveError::Ok
 }
 
+/// Start the optional WebTransport listener on this existing server.
+///
+/// A zero port requests an ephemeral UDP port. The certificate and private key are PEM encoded.
+/// The origin and token are required. The existing server stop function closes both listeners.
+/// Builds without the webtransport feature return value error.
+///
+/// # Safety
+///
+/// Each string and non-empty TLS byte slice must be readable for its specified length.
+/// The bound_port pointer, when present, must be writable.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn foxglove_server_start_webtransport(
+    server: Option<&FoxgloveWebSocketServer>,
+    host: FoxgloveString,
+    port: u16,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    origin: FoxgloveString,
+    token: FoxgloveString,
+    bound_port: Option<&mut u16>,
+) -> FoxgloveError {
+    #[cfg(not(feature = "webtransport"))]
+    {
+        let _ = (
+            server, host, port, cert, cert_len, key, key_len, origin, token, bound_port,
+        );
+        FoxgloveError::ValueError
+    }
+    #[cfg(feature = "webtransport")]
+    {
+        let Some(server) = server.and_then(FoxgloveWebSocketServer::as_ref) else {
+            return FoxgloveError::SinkClosed;
+        };
+        let Some(bound_port) = bound_port else {
+            return FoxgloveError::ValueError;
+        };
+        if cert.is_null() || cert_len == 0 || key.is_null() || key_len == 0 {
+            return FoxgloveError::ValueError;
+        }
+        let strings = (
+            unsafe { host.as_utf8_str() },
+            unsafe { origin.as_utf8_str() },
+            unsafe { token.as_utf8_str() },
+        );
+        let (Ok(host), Ok(origin), Ok(token)) = strings else {
+            return FoxgloveError::Utf8Error;
+        };
+        let Ok(ip) = host.parse() else {
+            return FoxgloveError::ValueError;
+        };
+        let identity = foxglove::websocket::TlsIdentity {
+            cert: unsafe { std::slice::from_raw_parts(cert, cert_len) }.to_vec(),
+            key: unsafe { std::slice::from_raw_parts(key, key_len) }.to_vec(),
+        };
+        match server.start_webtransport(
+            std::net::SocketAddr::new(ip, port),
+            identity,
+            origin.to_owned(),
+            token.to_owned(),
+        ) {
+            Ok(addr) => {
+                *bound_port = addr.port();
+                FoxgloveError::Ok
+            }
+            Err(error) => error.into(),
+        }
+    }
+}
+
 /// Get the port on which the server is listening.
 #[unsafe(no_mangle)]
 pub extern "C" fn foxglove_server_get_port(server: Option<&mut FoxgloveWebSocketServer>) -> u16 {

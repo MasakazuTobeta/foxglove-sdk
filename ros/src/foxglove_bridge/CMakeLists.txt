@@ -54,6 +54,10 @@ if(NOT DEFINED CACHE{FOXGLOVE_BRIDGE_REMOTE_ACCESS})
   endif()
 endif()
 option(FOXGLOVE_BRIDGE_REMOTE_ACCESS "Build with remote access gateway support" ${_remote_access_default})
+option(FOXGLOVE_WEBTRANSPORT "Build with experimental WebTransport support" OFF)
+if(FOXGLOVE_WEBTRANSPORT AND NOT FETCHCONTENT_SOURCE_DIR_FOXGLOVE_SDK)
+  message(FATAL_ERROR "WebTransport requires a local SDK dist built with FOXGLOVE_WEBTRANSPORT=ON")
+endif()
 
 if(FOXGLOVE_BRIDGE_REMOTE_ACCESS AND _glibc_too_old)
   message(WARNING "FOXGLOVE_BRIDGE_REMOTE_ACCESS=ON but build host has glibc ${_glibc_version} (< 2.35); the link step is likely to fail.")
@@ -190,6 +194,10 @@ target_compile_definitions(foxglove_bridge_component
 
 if (FOXGLOVE_BRIDGE_REMOTE_ACCESS)
   target_compile_definitions(foxglove_bridge_component PUBLIC FOXGLOVE_REMOTE_ACCESS)
+endif()
+
+if(FOXGLOVE_WEBTRANSPORT)
+  target_compile_definitions(foxglove_bridge_component PRIVATE FOXGLOVE_WEBTRANSPORT)
 endif()
 
 target_link_libraries(foxglove_bridge_component

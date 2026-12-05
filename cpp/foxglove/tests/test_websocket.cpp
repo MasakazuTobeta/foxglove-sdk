@@ -297,6 +297,16 @@ TEST_CASE("Start and stop server") {
   REQUIRE(server.stop() == foxglove::FoxgloveError::Ok);
 }
 
+TEST_CASE("Invalid WebTransport configuration leaves the WebSocket listener active") {
+  auto server = startServer(foxglove::Context::create());
+  const auto port = server.port();
+  foxglove::WebTransportServerOptions options;
+  REQUIRE_FALSE(server.startWebTransport(options).has_value());
+  REQUIRE(port != 0);
+  REQUIRE(server.port() == port);
+  REQUIRE(server.stop() == foxglove::FoxgloveError::Ok);
+}
+
 TEST_CASE("name is not valid utf-8") {
   foxglove::WebSocketServerOptions options;
   options.name = "\x80\x80\x80\x80";

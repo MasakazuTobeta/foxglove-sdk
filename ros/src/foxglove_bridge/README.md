@@ -130,6 +130,11 @@ Parameters are provided to configure the behavior of the bridge. These parameter
 - **tls**: Enable TLS/WebSocket Secure (WSS). Defaults to `false`.
 - **certfile**: Path to an X.509 certificate used for WSS. **Must be supplied if `tls` is set to `true`.**
 - **keyfile**: Path to the PEM-encoded PKCS#8 private key used to generate `certfile`. **Must be supplied if `tls` is set to `true`.**
+- **webtransport**: Enable the experimental HTTP/3 WebTransport listener (default: `false`). The existing WebSocket listener remains available.
+- **webtransport_address** / **webtransport_port**: WebTransport UDP bind address and port (defaults: `127.0.0.1` and `8766`, with port `0` requesting an ephemeral port).
+- **webtransport_origin**: The single HTTPS browser origin accepted by the listener.
+- **webtransport_certfile** / **webtransport_keyfile**: Paths to the PEM certificate chain and private key for WebTransport.
+- **webtransport_token_file**: Path to the WebTransport authentication token. Trailing line endings are ignored.
 - **use_sim_time**: Use the `/clock` topic as a time source. Defaults to `false`.
 - **sysinfo**: Publish process and system statistics (CPU, memory, etc.) on a channel. Defaults to `true`.
 - **sysinfo_topic**: Topic name for system info messages. Defaults to `/foxglove_bridge/sysinfo`.
@@ -143,6 +148,12 @@ Parameters are provided to configure the behavior of the bridge. These parameter
 - **point_cloud_compression_topic_denylist**: List of regular expressions ([ECMAScript grammar](https://en.cppreference.com/w/cpp/regex/ecmascript)) of topic names delivered with their original schema over remote access instead of being transparently Draco-compressed. Use this for point cloud topics whose exact values or point order must be preserved, since the default compression is lossy (kd-tree encoding with positions quantized to 12 bits, which also reorders points). Defaults to `[]` (all compressible point cloud topics are compressed); the launch file defaults this argument to `['(?!)']`, a never-matching pattern, because an empty array cannot be passed as a string array through a launch file. Compression applies to `sensor_msgs/msg/PointCloud2` topics and to channels carrying protobuf-encoded `foxglove.PointCloud` messages. Channels classified as Reliable skip compression automatically and deliver the raw point cloud on the control bytestream.
 - **point_cloud_compression_quantization_bits**: Quantization bits for point cloud positions when they are transparently Draco-compressed over remote access, between `1` and `30`. Fewer bits compress smaller but quantize coarser: the quantization step is the cloud's position range divided by 2^bits, so e.g. a cloud spanning 100 m at the default of `12` bits resolves to about 2.4 cm. Defaults to `12`, matching the SDK default. Applies to every compressed point cloud topic; use `point_cloud_compression_topic_denylist` to opt topics out of compression entirely.
 - **point_cloud_compression_method**: Draco encoding method for point clouds that are transparently compressed over remote access: `kd-tree` or `sequential`. `kd-tree` (the default, matching the SDK default) gives the best compression ratio but reorders points. `sequential` preserves point order, at a lower compression ratio. Under both methods, float64 fields are narrowed to float32, and positions and float32 fields are quantized to `point_cloud_compression_quantization_bits`. Applies to every compressed point cloud topic; use `point_cloud_compression_topic_denylist` for topics whose exact values must be preserved.
+
+#### Direct WebTransport
+
+Build the local SDK distribution with `make -C cpp build-dist FOXGLOVE_WEBTRANSPORT=ON FOXGLOVE_REMOTE_ACCESS=OFF` and compile the ROS bridge with `-DFOXGLOVE_WEBTRANSPORT=ON -DFOXGLOVE_BRIDGE_REMOTE_ACCESS=OFF -DFETCHCONTENT_SOURCE_DIR_FOXGLOVE_SDK=/path/to/cpp/dist`. Supply the origin, TLS identity and token file when enabling the listener. WebTransport currently supports topic discovery and subscriptions over a reliable stream. Client publications are disabled for this transport.
+
+A client opens `/wt` and creates one bidirectional stream. Each frame starts with a one-byte kind (1 for UTF-8 JSON, 2 for binary) and a four-byte big-endian payload length. The first client frame is `{"op":"wt_auth","token":"<64 hex digits>"}`. After `{"op":"wt_ready"}`, the stream carries Foxglove SDK v1 messages and preserves their payloads.
 
 #### Capabilities
 

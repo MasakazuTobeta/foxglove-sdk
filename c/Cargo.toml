@@ -22,13 +22,14 @@ crate-type = ["staticlib", "cdylib"]
 [features]
 default = ["aws-lc-rs"]
 remote-access = ["foxglove/remote-access"]
+webtransport = ["foxglove/webtransport"]
 require-cuda = ["foxglove/require-cuda"]
 aws-lc-rs = ["foxglove/aws-lc-rs"]
 ring = ["foxglove/ring"]
 
 # The full set of supported features, with opinionated choices for mutually-
 # exclusive feature sets.
-full = ["aws-lc-rs", "remote-access"]
+full = ["aws-lc-rs", "remote-access", "webtransport"]
 
 [lints]
 workspace = true

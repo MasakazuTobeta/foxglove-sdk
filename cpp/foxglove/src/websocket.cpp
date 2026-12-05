@@ -310,6 +310,28 @@ FoxgloveError WebSocketServer::stop() {
   return FoxgloveError(error);
 }
 
+FoxgloveResult<uint16_t> WebSocketServer::startWebTransport(const WebTransportServerOptions& options
+) const {
+  uint16_t port = 0;
+  const auto& tls = options.tls_identity;
+  const foxglove_error error = foxglove_server_start_webtransport(
+    impl_.get(),
+    {options.host.data(), options.host.size()},
+    options.port,
+    reinterpret_cast<const uint8_t*>(tls.cert.data()),
+    tls.cert.size(),
+    reinterpret_cast<const uint8_t*>(tls.key.data()),
+    tls.key.size(),
+    {options.origin.data(), options.origin.size()},
+    {options.token.data(), options.token.size()},
+    &port
+  );
+  if (error != foxglove_error::FOXGLOVE_ERROR_OK) {
+    return tl::unexpected(static_cast<FoxgloveError>(error));
+  }
+  return port;
+}
+
 uint16_t WebSocketServer::port() const {
   return foxglove_server_get_port(impl_.get());
 }

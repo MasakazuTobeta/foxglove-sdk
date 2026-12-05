@@ -333,6 +333,15 @@ struct WebSocketServerOptions {
   // New fields are appended last so that adding them preserves the layout of pre-existing fields.
 };
 
+/// @brief TLS and authentication settings for an optional WebTransport listener.
+struct WebTransportServerOptions {
+  std::string host = "127.0.0.1";
+  uint16_t port = 0;
+  TlsIdentity tls_identity;
+  std::string origin;
+  std::string token;
+};
+
 /// @brief A WebSocket server for visualization in Foxglove.
 ///
 /// After your server is started, you can open the Foxglove app to visualize your data. See
@@ -346,6 +355,10 @@ class WebSocketServer final {
 public:
   /// @brief Create a new WebSocket server with the given options.
   static FoxgloveResult<WebSocketServer> create(WebSocketServerOptions&& options);
+
+  /// Start a WebTransport listener and return its bound UDP port. Uses the existing callbacks.
+  [[nodiscard]] FoxgloveResult<uint16_t> startWebTransport(const WebTransportServerOptions& options
+  ) const;
 
   /// Get the port on which the server is listening.
   [[nodiscard]] uint16_t port() const;
