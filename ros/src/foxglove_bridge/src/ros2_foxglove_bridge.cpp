@@ -241,7 +241,6 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
   for (const auto* topics : {&freshnessTopics, &webTransportCommandTopics}) {
     for (const auto& topic : *topics) {
       const auto resolved = get_node_topics_interface()->resolve_topic_name(topic);
-      _freshnessProtectedTopics.insert(resolved);
       resolvedTopics.emplace(topic, resolved);
     }
   }
@@ -273,6 +272,7 @@ FoxgloveBridge::FoxgloveBridge(const rclcpp::NodeOptions& options)
     if (!inserted && entry->second != milliseconds) {
       throw std::invalid_argument("Conflicting command freshness deadlines for " + resolved->second);
     }
+    _freshnessProtectedTopics.insert(resolved->second);
   }
 #if defined(FOXGLOVE_BRIDGE_COMMAND_FRESHNESS) || defined(FOXGLOVE_WEBTRANSPORT)
   const auto deadlinesFor = [&commandDeadlines, &resolvedTopics](

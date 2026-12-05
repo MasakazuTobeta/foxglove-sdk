@@ -57,7 +57,7 @@ void declareParameters(rclcpp::Node* node) {
   auto freshnessTopicsDescription = rcl_interfaces::msg::ParameterDescriptor{};
   freshnessTopicsDescription.name = PARAM_COMMAND_FRESHNESS_TOPICS;
   freshnessTopicsDescription.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING_ARRAY;
-  freshnessTopicsDescription.description = "Exact ROS topics that require WSS command freshness";
+  freshnessTopicsDescription.description = "Exact ROS topics enabled for WSS command freshness";
   freshnessTopicsDescription.read_only = true;
   node->declare_parameter(PARAM_COMMAND_FRESHNESS_TOPICS, std::vector<std::string>{},
                           freshnessTopicsDescription);

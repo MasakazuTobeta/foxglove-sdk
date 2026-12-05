@@ -9,18 +9,17 @@ use super::ws_protocol::client::MessageData;
 use super::{Client, ClientChannel, ClientChannelId};
 use crate::FoxgloveError;
 
-const DEFAULT_COMMAND_AGE_MS: u32 = 100;
 const MAX_COMMAND_CHANNELS: usize = 64;
 const MAX_COMMAND_FRAME_SIZE: usize = 512;
 const COMMAND_HEADER: [u8; 2] = [0x43, 5];
 
-/// A monotonic command deadline on the receiving host.
-pub struct CommandDeadline(Instant);
+/// An optional monotonic command deadline on the receiving host.
+pub struct CommandDeadline(Option<Instant>);
 
 impl CommandDeadline {
-    /// Tests whether the command can still be applied.
+    /// Tests whether the command has no deadline or is still within its deadline.
     pub fn is_fresh(&self) -> bool {
-        Instant::now() < self.0
+        self.0.is_none_or(|deadline| Instant::now() < deadline)
     }
 }
 
@@ -30,7 +29,7 @@ type CommandHandler = dyn Fn(Client, &ClientChannel, &[u8], &CommandDeadline) + 
 
 /// Configures deadline-checked client publications for explicitly permitted topics.
 pub struct CommandFreshnessPolicy {
-    topics: HashMap<String, u32>,
+    topics: HashMap<String, Option<u32>>,
     handler: Box<CommandHandler>,
     registration_check: Option<Box<RegistrationCheck>>,
 }
@@ -38,6 +37,7 @@ pub struct CommandFreshnessPolicy {
 impl CommandFreshnessPolicy {
     /// Creates a policy from exact topic names and a synchronous publication handler.
     ///
+    /// Topics have no deadline until configured with [`Self::with_topic_deadlines`].
     /// The handler must check the deadline just before applying the command. Ordinary
     /// publication callbacks are not used for these commands.
     pub fn new(
@@ -45,16 +45,13 @@ impl CommandFreshnessPolicy {
         handler: impl Fn(Client, &ClientChannel, &[u8], &CommandDeadline) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            topics: topics
-                .into_iter()
-                .map(|topic| (topic, DEFAULT_COMMAND_AGE_MS))
-                .collect(),
+            topics: topics.into_iter().map(|topic| (topic, None)).collect(),
             handler: Box::new(handler),
             registration_check: None,
         }
     }
 
-    /// Overrides the maximum age, in milliseconds, for existing policy topics.
+    /// Requires a maximum age, in milliseconds, for selected policy topics.
     ///
     /// Returns an error for an unknown topic, duplicate entry, or zero deadline.
     pub fn with_topic_deadlines(
@@ -73,7 +70,7 @@ impl CommandFreshnessPolicy {
                     "Command deadline topic {topic} is not enabled"
                 ))
             })?;
-            *limit = deadline;
+            *limit = Some(deadline);
             configured.insert(topic);
         }
         Ok(self)
@@ -90,8 +87,8 @@ impl CommandFreshnessPolicy {
         self
     }
 
-    pub(super) fn protects(&self, topic: &str) -> bool {
-        self.topics.contains_key(topic)
+    pub(super) fn requires_deadline(&self, topic: &str) -> bool {
+        self.topics.get(topic).is_some_and(Option::is_some)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -108,7 +105,7 @@ pub(super) enum FreshnessControl {
 
 struct RegisteredCommand {
     sequence: u32,
-    max_age_ms: u32,
+    max_age_ms: Option<u32>,
 }
 
 pub(super) struct CommandSession {
@@ -162,7 +159,11 @@ impl CommandSession {
             && self.policy.topics.contains_key(&channel.topic)
     }
 
-    pub(super) fn register(&mut self, client: Client, channel: &ClientChannel) -> Option<u32> {
+    pub(super) fn register(
+        &mut self,
+        client: Client,
+        channel: &ClientChannel,
+    ) -> Option<(u32, Option<u32>)> {
         let max_age_ms = *self.policy.topics.get(&channel.topic)?;
         let accepted = self
             .policy
@@ -176,7 +177,7 @@ impl CommandSession {
                 max_age_ms,
             }),
         );
-        accepted.then_some(max_age_ms)
+        accepted.then_some((channel.id.into(), max_age_ms))
     }
 
     pub(super) fn clock(&self, id: u32) -> Option<serde_json::Value> {
@@ -203,18 +204,28 @@ impl CommandSession {
             return None;
         }
         packet.advance(COMMAND_HEADER.len());
-        let (message, deadline, sequence) = decode_command(packet, self.id, self.epoch, now)?;
+        let (message, expiry_ms, sequence) = decode_command(packet, self.id)?;
         let previous = self
             .sequence
             .get_mut(&ClientChannelId::new(message.channel_id))?
             .as_mut()?;
-        if sequence <= previous.sequence
-            || deadline.0.duration_since(now) > Duration::from_millis(previous.max_age_ms.into())
-        {
+        if sequence <= previous.sequence {
             return None;
         }
+        let expiry = match (previous.max_age_ms, expiry_ms) {
+            (None, 0) => None,
+            (Some(limit), expiry_ms) if expiry_ms != 0 => {
+                let deadline = self.epoch.checked_add(Duration::from_millis(expiry_ms))?;
+                let remaining = deadline.checked_duration_since(now)?;
+                if remaining.is_zero() || remaining > Duration::from_millis(limit.into()) {
+                    return None;
+                }
+                Some(deadline)
+            }
+            _ => return None,
+        };
         previous.sequence = sequence;
-        Some((message, deadline))
+        Some((message, CommandDeadline(expiry)))
     }
 
     pub(super) fn deliver(
@@ -224,37 +235,30 @@ impl CommandSession {
         payload: &[u8],
         deadline: &CommandDeadline,
     ) {
-        if self.policy.protects(&channel.topic) && deadline.is_fresh() {
+        if self.policy.topics.contains_key(&channel.topic) && deadline.is_fresh() {
             (self.policy.handler)(client, channel, payload, deadline);
         }
     }
 }
 
-pub(super) fn registration_ack(op: &str, accepted: &[(u32, u32)]) -> String {
+pub(super) fn registration_ack(op: &str, accepted: &[(u32, Option<u32>)]) -> String {
     let channel_ids: Vec<_> = accepted.iter().map(|&(id, _)| id).collect();
     let deadlines: BTreeMap<_, _> = accepted.iter().copied().collect();
     serde_json::json!({"op":op,"channelIds":channel_ids,"deadlinesMs":deadlines}).to_string()
 }
 
-fn decode_command(
-    mut packet: &[u8],
-    session: u64,
-    epoch: Instant,
-    now: Instant,
-) -> Option<(MessageData<'_>, CommandDeadline, u32)> {
+fn decode_command(mut packet: &[u8], session: u64) -> Option<(MessageData<'_>, u64, u32)> {
     if packet.len() < 26 || packet.get_u64() != session {
         return None;
     }
     let sequence = packet.get_u32();
-    let expires = Duration::from_millis(packet.get_u64());
-    let deadline = epoch.checked_add(expires)?;
-    let remaining = deadline.checked_duration_since(now)?;
-    if sequence == 0 || remaining.is_zero() || packet.get_u8() != 1 {
+    let expiry_ms = packet.get_u64();
+    if sequence == 0 || packet.get_u8() != 1 {
         return None;
     }
     Some((
         MessageData::new(packet.get_u32_le(), packet),
-        CommandDeadline(deadline),
+        expiry_ms,
         sequence,
     ))
 }
@@ -264,8 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_requires_current_session_and_future_deadline() {
-        let now = Instant::now();
+    fn command_requires_current_session_and_message_data() {
         let mut frame = [0; 26];
         frame[..8].copy_from_slice(&42_u64.to_be_bytes());
         frame[8..12].copy_from_slice(&1_u32.to_be_bytes());
@@ -273,13 +276,13 @@ mod tests {
         frame[20] = 1;
         frame[21..25].copy_from_slice(&7_u32.to_le_bytes());
         frame[25] = 9;
-        let (message, _, sequence) = decode_command(&frame, 42, now, now).expect("fresh command");
+        let (message, expiry_ms, sequence) = decode_command(&frame, 42).expect("command frame");
+        assert_eq!(expiry_ms, 100);
         assert_eq!(message, MessageData::new(7, &[9][..]));
         assert_eq!(sequence, 1);
-        assert!(decode_command(&frame, 43, now, now).is_none());
-        assert!(decode_command(&frame, 42, now, now + Duration::from_millis(100)).is_none());
+        assert!(decode_command(&frame, 43).is_none());
         frame[20] = 0;
-        assert!(decode_command(&frame, 42, now, now).is_none());
+        assert!(decode_command(&frame, 42).is_none());
     }
     #[test]
     fn topic_overrides_apply_per_command_channel() {
@@ -342,8 +345,10 @@ mod tests {
         assert!(send(&mut session, 1, 60));
         assert!(!send(&mut session, 2, 251));
         assert!(send(&mut session, 2, 250));
-        assert!(!send(&mut session, 3, 101));
-        assert!(send(&mut session, 3, 100));
+        assert!(!send(&mut session, 3, 100));
+        assert!(!send(&mut session, 1, 0));
+        assert!(send(&mut session, 3, 0));
+        assert!(CommandDeadline(None).is_fresh());
     }
 
     #[tokio::test]
@@ -367,9 +372,9 @@ mod tests {
                     key: cert.signing_key.serialize_pem().into_bytes(),
                 })
                 .capabilities([Capability::ClientPublish])
-                .command_freshness(CommandFreshnessPolicy::new(["/bench/cmd".into()], move |_, _, payload, deadline| {
+                .command_freshness(CommandFreshnessPolicy::new(["/bench/cmd".into(), "/bench/open".into()], move |_, _, payload, deadline| {
                     received.send((payload.to_vec(), deadline.is_fresh())).expect("record command");
-                }).with_registration_check(|_, channel| channel.schema_name == "test"))
+                }).with_topic_deadlines([("/bench/cmd".into(), 100)]).expect("configured deadline").with_registration_check(|_, channel| channel.schema_name == "test"))
                 .start().await.expect("WSS server");
             let mut client = WebSocketClient::connect_secure(format!("127.0.0.1:{}",server.port()), cert.cert)
                 .await.expect("WSS session");
@@ -383,9 +388,9 @@ mod tests {
             let ready = json(&mut client).await;
             assert_eq!(ready["op"], "command_freshness");
             let session: u64 = ready["commandSession"].as_str().expect("session").parse().expect("session number");
-            client.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/cmd","encoding":"json","schemaName":"test"},{"id":2,"topic":"/bench/cmd","encoding":"json","schemaName":"invalid"}]}"#))
+            client.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/cmd","encoding":"json","schemaName":"test"},{"id":2,"topic":"/bench/cmd","encoding":"json","schemaName":"invalid"},{"id":3,"topic":"/bench/open","encoding":"json","schemaName":"test"}]}"#))
                 .await.expect("advertise");
-            assert_eq!(json(&mut client).await, serde_json::json!({"op":"command_advertised","channelIds":[1],"deadlinesMs":{"1":100}}));
+            assert_eq!(json(&mut client).await, serde_json::json!({"op":"command_advertised","channelIds":[1,3],"deadlinesMs":{"1":100,"3":null}}));
             client.send(Message::binary(vec![1,1,0,0,0,b'L'])).await.expect("unversioned command");
             assert_eq!(json(&mut client).await["op"], "status");
             client.send(Message::text(r#"{"op":"clock","id":7}"#)).await.expect("clock");
@@ -409,14 +414,17 @@ mod tests {
             ] {
                 client.send(bad).await.expect("test rejected command");
             }
+            client.send(command(session,1,0,1,b'Z')).await.expect("zero invalid on bounded channel");
             client.send(command(session,2,now+95,1,b'A')).await.expect("fresh command");
             assert_eq!(commands.recv().await, Some((vec![b'A'],true)));
             client.send(command(session,2,now+95,1,b'R')).await.expect("repeated sequence");
             client.send(command(session,1,now+95,1,b'O')).await.expect("older sequence");
             client.send(command(session,3,now+95,1,b'B')).await.expect("next command");
             assert_eq!(commands.recv().await, Some((vec![b'B'],true)));
+            client.send(command(session,1,0,3,b'U')).await.expect("unlimited command");
+            assert_eq!(commands.recv().await, Some((vec![b'U'],true)));
             assert!(commands.try_recv().is_err());
-            client.send(Message::text(r#"{"op":"unadvertise","channelIds":[1],"deadlinesMs":{"1":100}}"#)).await.expect("retire command ID");
+            client.send(Message::text(r#"{"op":"unadvertise","channelIds":[1]}"#)).await.expect("retire command ID");
             client.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/other","encoding":"json","schemaName":"test"}]}"#)).await.expect("try retargeting a retired ID");
             assert_eq!(json(&mut client).await["op"], "status");
             assert_eq!(json(&mut client).await["channelIds"], serde_json::json!([]));

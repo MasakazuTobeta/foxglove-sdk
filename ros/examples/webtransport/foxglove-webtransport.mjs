@@ -11,6 +11,7 @@ function channelDeadline(message, id) {
   const limits = message.deadlinesMs;
   if (!limits || typeof limits !== 'object' || Array.isArray(limits) || !Object.hasOwn(limits, id)) return 'invalid';
   const ms = limits[id];
+  if (ms === null) return 0; // An explicit null requests an unlimited command.
   return Number.isInteger(ms) && ms >= 1 && ms <= 0xffffffff ? ms : 'invalid';
 }
 
@@ -229,11 +230,16 @@ export class FoxgloveWebTransport extends EventTarget {
     if (!this.isAdvertised(channel)) return false;
     const maxSize = this.#transport.datagrams.maxDatagramSize;
     if (!Number.isFinite(maxSize) || bytes.length + 22 > Math.min(DATAGRAM_LIMIT, maxSize)) return false;
-    const c = this.#bounds;
-    if (!c || now < c.at || now - c.at > CLOCK_HOLDOVER_MS || this.#writing || this.#sequence === 0xffffffff) return false;
-    const slack = this.#channels.get(channel) - 1; // Reserve one millisecond for clock quantization.
-    const expires = Math.floor(sampledAt + c.lo - Math.abs(sampledAt - c.at) * CLOCK_DRIFT + slack);
-    if (!Number.isSafeInteger(expires) || expires < slack || now + c.hi + (now - c.at) * CLOCK_DRIFT >= expires) return false;
+    if (this.#writing || this.#sequence === 0xffffffff) return false;
+    const deadlineMs = this.#channels.get(channel);
+    let expires = 0;
+    if (deadlineMs > 0) {
+      const c = this.#bounds;
+      if (!c || now < c.at || now - c.at > CLOCK_HOLDOVER_MS) return false;
+      const slack = deadlineMs - 1; // Reserve one millisecond for clock quantization.
+      expires = Math.floor(sampledAt + c.lo - Math.abs(sampledAt - c.at) * CLOCK_DRIFT + slack);
+      if (!Number.isSafeInteger(expires) || expires <= 0 || expires < slack || now + c.hi + (now - c.at) * CLOCK_DRIFT >= expires) return false;
+    }
     const frame = new Uint8Array(22 + bytes.length);
     frame[0] = 0x43;
     frame[1] = 5;

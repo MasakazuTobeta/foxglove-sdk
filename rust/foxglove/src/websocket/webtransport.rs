@@ -324,12 +324,12 @@ mod tests {
                 .start().await.expect("command server");
             let (observed, mut receipts) = tokio::sync::mpsc::unbounded_channel();
             let policy = crate::websocket::WebTransportCommands::new(
-                ["/bench/command".into()],
+                ["/bench/command".into(), "/bench/open".into()],
                 move |_, channel, data, deadline| {
-                    assert_eq!(channel.topic, "/bench/command");
+                    assert!(["/bench/command", "/bench/open"].contains(&channel.topic.as_str()));
                     observed.send((data.to_vec(), deadline.is_fresh())).expect("command evidence");
                 },
-            ).with_registration_check(|_, channel| channel.schema_name != "invalid");
+            ).with_topic_deadlines([("/bench/command".into(), 100)]).expect("configured deadline").with_registration_check(|_, channel| channel.schema_name != "invalid");
             let address = server.start_webtransport_with_commands(
                 "127.0.0.1:0".parse().expect("command address"),
                 TlsIdentity { cert: certificate.cert.pem().into_bytes(), key: certificate.signing_key.serialize_pem().into_bytes() },
@@ -348,9 +348,9 @@ mod tests {
             assert_eq!(ready["datagramPublish"], true);
             let session: u64 = ready["commandSession"].as_str().expect("session binding").parse().expect("session id");
             assert_eq!(json(&mut stream).await["capabilities"], serde_json::json!(["clientPublish"]));
-            stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"},{"id":2,"topic":"/bench/denied","encoding":"json","schemaName":"test"},{"id":3,"topic":"/bench/command","encoding":"json","schemaName":"invalid"}]}"#))
+            stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"},{"id":2,"topic":"/bench/denied","encoding":"json","schemaName":"test"},{"id":3,"topic":"/bench/command","encoding":"json","schemaName":"invalid"},{"id":4,"topic":"/bench/open","encoding":"json","schemaName":"test"}]}"#))
                 .await.expect("register channels");
-            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[1],"deadlinesMs":{"1":100}}));
+            assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[1,4],"deadlinesMs":{"1":100,"4":null}}));
 
             use bytes::{BufMut, BytesMut};
             let payload = bytes::Bytes::from_static(&[1, 1, 0, 0, 0, b'R']);
@@ -376,15 +376,18 @@ mod tests {
             send_command(session ^ 1, 1, tick + 95, 1, b'S');
             send_command(session, 1, tick + 95, 2, b'D');
             send_command(session, 1, tick + 95, 3, b'I');
+            send_command(session, 1, 0, 1, b'Z');
             send_command(session, 2, tick + 95, 1, b'A');
             assert_eq!(receipts.recv().await, Some((vec![b'A'], true)));
             send_command(session, 1, tick + 95, 1, b'O');
             send_command(session, 2, tick + 95, 1, b'R');
             send_command(session, 3, tick + 95, 1, b'B');
             assert_eq!(receipts.recv().await, Some((vec![b'B'], true)));
+            send_command(session, 1, 0, 4, b'U');
+            assert_eq!(receipts.recv().await, Some((vec![b'U'], true)));
             assert!(receipts.try_recv().is_err());
 
-            stream.send(Message::text(r#"{"op":"unadvertise","channelIds":[1],"deadlinesMs":{"1":100}}"#)).await.expect("retire channel");
+            stream.send(Message::text(r#"{"op":"unadvertise","channelIds":[1]}"#)).await.expect("retire channel");
             stream.send(Message::text(r#"{"op":"advertise","channels":[{"id":1,"topic":"/bench/command","encoding":"json","schemaName":"test"}]}"#))
                 .await.expect("attempt to reuse ID");
             assert_eq!(json(&mut stream).await, serde_json::json!({"op":"wt_advertised","channelIds":[],"deadlinesMs":{}}));

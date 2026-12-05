@@ -271,3 +271,24 @@ test('malformed or missing channel limits never activate that channel through th
   assert.deepEqual(ids.filter(id => f.sock.isAdvertised(id)), [1, 2]);
   f.sock.close();
 });
+
+test('unlimited datagrams carry zero expiry without a clock sample and retain single-use inputs', async () => {
+  const f = fixture();
+  await f.open();
+  f.sock.send(advertise);
+  f.receive(frame(1, JSON.stringify({ op: 'wt_advertised', channelIds: [id], deadlinesMs: { [id]: null } })));
+  await flush();
+  assert(f.sock.isAdvertised(id));
+  f.setTime(20000);
+  assert(f.sock.sendCommand(command, 1001));
+  assert.equal(f.sock.sendCommand(command, 1002), false); // Previous write still pending.
+  await flush();
+  const wire = f.datagrams.at(-1), header = new DataView(wire.buffer);
+  assert.equal(header.getBigUint64(2), BigInt(session));
+  assert.equal(header.getUint32(10), 1);
+  assert.equal(header.getBigUint64(14), 0n);
+  assert.deepEqual(wire.slice(22), command);
+  assert.equal(f.sock.sendCommand(command, 1002), false);
+  assert.equal(f.sock.lastSequence, 1);
+  f.sock.close();
+});

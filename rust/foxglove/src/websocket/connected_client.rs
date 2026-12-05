@@ -426,7 +426,7 @@ impl ConnectedClient {
         if server
             .command_freshness
             .as_ref()
-            .is_some_and(|policy| policy.protects(&client_channel.topic))
+            .is_some_and(|policy| policy.requires_deadline(&client_channel.topic))
         {
             self.send_error("This topic requires a deadline-checked command frame".to_string());
             return;
@@ -508,9 +508,9 @@ impl ConnectedClient {
             if let Some(session) = _inbound.freshness.as_mut()
                 && let Some(channel) = _registered
                 && session.can_register(&channel)
-                && let Some(deadline) = session.register(Client::new(self), &channel)
+                && let Some(registration) = session.register(Client::new(self), &channel)
             {
-                accepted.push((u32::from(channel.id), deadline));
+                accepted.push(registration);
             }
         }
         #[cfg(feature = "websocket-tls")]
@@ -534,12 +534,11 @@ impl ConnectedClient {
             let Ok(channel) = ClientChannel::try_from(channel) else {
                 continue;
             };
-            let id = channel.id;
             if commands.freshness.can_register(&channel)
                 && let Some(channel) = self.register_client_channel(server, channel)
-                && let Some(deadline) = commands.freshness.register(Client::new(self), &channel)
+                && let Some(registration) = commands.freshness.register(Client::new(self), &channel)
             {
-                accepted.push((u32::from(id), deadline));
+                accepted.push(registration);
             }
         }
         self.send_control_msg(Message::text(registration_ack("wt_advertised", &accepted)));
